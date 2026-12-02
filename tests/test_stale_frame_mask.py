@@ -100,6 +100,18 @@ class TestStaleFrameMask(unittest.TestCase):
         block = self.text[i:j]
         self.assertIn("staleOn(video)", block, "分片边界 seek 未盖遮罩")
 
+    def test_mse_part_rejects_foreign_owner(self):
+        """分片下载期间 video 若被换到另一个源文件, 旧分片禁止 append。
+        真机录屏证据: 白天银车/夜间车库两套画面按分片 2 秒交替, 源视频和
+        服务端缓存都干净, 只能是异源分片被 append 进同一个 SourceBuffer。"""
+        i = self.text.find("function previewStream(")
+        j = self.text.find("function makeVideo()", i)
+        block = self.text[i:j]
+        self.assertIn("const ownerUrl = file.url", block, "须记录分片来源文件")
+        self.assertIn("video._mseOwner = ownerUrl", block, "须给 video 打上归属标记")
+        self.assertIn("video._mseOwner !== ownerUrl", block, "append 前须校验归属")
+        self.assertIn("video.dataset.fileUrl !== ownerUrl", block, "换主后须丢弃旧分片")
+
     def test_new_frame_events_clear_stale(self):
         i = self.text.find("v.onloadeddata = v.oncanplay = v.onplaying")
         j = self.text.find("v.onended =", i)
