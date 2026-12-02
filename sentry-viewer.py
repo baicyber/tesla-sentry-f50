@@ -319,7 +319,9 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.37"
+# 26.0.38 = 回退到 26.0.29 的播放器代码 (撤掉 26.0.31~26.0.37 全部改闪修复), 仅保留 26.0.30 的导出面板样式修复。
+# 版本号必须大于 26.0.37, 否则设备 OTA 会判定为旧版不肯更新。
+APP_VERSION = "26.0.38"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -2091,7 +2093,7 @@ body.watching { overflow:hidden; }
 @keyframes show-buffering { from { visibility:hidden; } to { visibility:visible; } }
 .player .cload button { pointer-events:auto; padding:6px; }
 /* 跨段占位最后一帧: 只做短暂平滑过渡, 必须淡出, 不能长期盖住新段的错误旧画面 */
-.player .vcell canvas.hold { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; pointer-events:none; z-index:0; }
+.player .vcell canvas.hold { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; pointer-events:none; z-index:1; }
 .player .vcell canvas.hold.fade { animation:hold-fade .35s ease forwards; }
 @keyframes hold-fade { to { opacity:0; } }
 /* MSE seek/分片切换时, 浏览器会保留解码器里的旧帧直到新帧到位。若旧帧恰好是
@@ -2099,9 +2101,6 @@ body.watching { overflow:hidden; }
    新帧解码后立即淡出, 既不黑屏闪烁也不暴露陈旧帧。z-index 低于 clabel/cload。 */
 .player .vcell .stale { position:absolute; inset:0; z-index:1; background:var(--stage); opacity:0; pointer-events:none; transition:opacity .12s linear; }
 .player .vcell .stale.on { opacity:1; }
-/* 门控: 遮罩只是盖住画面, 旧帧仍在 video 元素里。等待新帧期间把 video 本身设为
-   透明, 即使遮罩因任何事件被提前撤掉, 也不可能露出上一镜头的旧帧。 */
-.player .vcell > video[data-frame-gate="0"] { opacity:0; }
 .player .cambar { order:1; justify-content:flex-start; flex-wrap:nowrap; overflow-x:auto; padding:2px 0; }
 .player .cambar button { white-space:nowrap; border-radius:6px; padding:7px 13px; min-height:38px; }
 .player .cambar button.on { background:var(--text); color:var(--bg); border-color:var(--text); }
@@ -3804,84 +3803,11 @@ function bufferedPosition(video, time) {
 }
 
 function releaseVideo(v) {
-  // 先掐断分片流: 只解绑 src 不停止 append, 旧流还会往这个元素的 SourceBuffer 里写,
-  // 播放时两套画面就会交替冒出来。
-  if (typeof v._mseStop === 'function') { try { v._mseStop(); } catch (e) {} }
-  v._mseStop = null; v._mseToken = null; v._mseOwner = null;
   if (v._streamAbort) { v._streamAbort.abort(); v._streamAbort = null; }
   v._onStreamFail = null;
   v.pause();
   v.removeAttribute('src');
   v.load();
-}
-
-// 播放器里只允许"一条录像在画"。真机录屏里同一个播放器会按两秒节奏在两条完全
-// 不同的录像之间来回切(夜间车库 / 白天街道), 遮罩和 seek 门控都拦不住——那不是
-// 一帧旧画面, 而是另一个元素/另一条流在画。这里把所有能出现"两条录像"的口子焊死,
-// 并每秒钟自检一次, 发现就按当前进度重建那一格。
-function purgeStrayVideos(cells) {
-  const keep = new Set();
-  cells.forEach(cell => cell.querySelectorAll('video').forEach(v => keep.add(v)));
-  document.querySelectorAll('#player video').forEach(v => {
-    if (keep.has(v)) return;
-    v.onerror = v.onended = null;
-    releaseVideo(v);
-    v.remove();
-  });
-}
-
-let pictureCheckAt = 0, pictureRepairAt = 0, pictureRepairs = 0;
-
-function enforceSinglePicture() {
-  if (!curClips.length || !byId('player').classList.contains('open')) return;
-  const now = performance.now();
-  if (now - pictureCheckAt < 1000) return;
-  pictureCheckAt = now;
-  const group = currentClip();
-  if (!group) return;
-  const grid = byId('vgrid');
-  const channels = camSel === 'all' ? allCameras : [camSel];
-  const want = new Map(channels.map(cam => [cam, (group.vids.find(f => f.cam === cam) || {}).url]));
-  let broken = false;
-  const seen = new Set();
-  for (const cell of [...grid.children]) {
-    const cam = cell.dataset.cam;
-    const vids = [...cell.querySelectorAll('video')];
-    // 一个格子只能有一个 video: 多出来的就是叠着播的旧录像。
-    if (vids.length > 1) {
-      vids.slice(1).forEach(v => { v.onerror = v.onended = null; releaseVideo(v); v.remove(); });
-      broken = true;
-    }
-    // 同一摄像头只能有一个格子。重复格子会让 children.length 变成 5/6,
-    // layoutPlayer 按它算行列, 2x2 就被撑成 2x3, 四路画面挤小重排 = 画面错乱。
-    if (!want.has(cam) || seen.has(cam)) { cell.remove(); broken = true; continue; }
-    seen.add(cam);
-    const v = cell.querySelector('video');
-    if (!v) continue;                     // "此时段无画面" 占位格, 正常
-    const url = want.get(cam);
-    // 元素绑定的源必须就是当前片段这一路, 否则说明时间轴/挂载换错了片段。
-    if (url && v.dataset.fileUrl && v.dataset.fileUrl !== url) { broken = true; continue; }
-    const rect = v.getBoundingClientRect();
-    if (rect.width < 8 || rect.height < 8) continue;
-    const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    if (!top) continue;
-    // 画面正中最上层如果有另一个 video, 或属于别的格子, 就是有东西盖在上面画。
-    if (top.tagName === 'VIDEO') { if (top !== v) broken = true; }
-    else {
-      const holder = top.closest('.vcell');
-      if (holder && holder !== cell) broken = true;
-    }
-  }
-  // 少格子(某一路的异常见)也要按当前进度重挂补齐。
-  if (seen.size !== want.size) broken = true;
-  if (!broken) { pictureRepairs = 0; return; }
-  // 反复出现时放慢重建, 避免陷入 1.5s 一次的抖动。
-  if (now - pictureRepairAt < (pictureRepairs >= 3 ? 8000 : 1500)) return;
-  pictureRepairAt = now;
-  pictureRepairs++;
-  purgeStrayVideos([...grid.children]);
-  // 反复出现说明不是偶发脏元素, 这一格彻底重挂(不复用), 重新拉流。
-  showClip(curClipIx, playbackOffset(), false, false, pictureRepairs < 3);
 }
 
 function dropPrefetch() {
@@ -4216,19 +4142,6 @@ async function readySource(file, quality, signal, openParts) {
 
 function previewStream(video, file, seconds, quality, signal, failed) {
   video.dataset.parts = '1';
-  // 一个 video 只允许服务一个源文件。真机录屏证据: 播放中两条不同录像(白天银车 /
-  // 夜间车库)按分片交替, 源视频与服务端分片缓存都干净 -> 只能是某个分片被 append
-  // 进了已换主的 video 的 SourceBuffer。这里把归属钉死, 换主后旧分片一律丢弃。
-  const ownerUrl = file.url;
-  video._mseOwner = ownerUrl;
-  // 这条流服务的是哪个格子的哪一路。append 时同时校验 cam, 防止元素被换给别的
-  // 摄像头后旧流继续往里写 (左右B柱 曾出现显示同一画面)。
-  const myCam = video.dataset.cam || '';
-  // 同一个 video 元素上同时只允许一条分片流写入。两条流各自 append 时, 它们的
-  // timestampOffset 完全重叠(index*秒), 画面就会按分片在两个录像之间来回跳。
-  const token = {};
-  if (typeof video._mseStop === 'function') { try { video._mseStop(); } catch (e) {} }
-  video._mseToken = token;
   const params = new URLSearchParams({file:file.url, q:quality, watch:watchId});
   const mime = previewMime(quality);
   if (!supportsPreviewMse(quality)) {
@@ -4259,9 +4172,7 @@ function previewStream(video, file, seconds, quality, signal, failed) {
     clearInterval(timer);
     if (fetching) fetching.abort();
     URL.revokeObjectURL(url);
-    if (video._mseToken === token) { video._mseToken = null; video._mseStop = null; }
   };
-  video._mseStop = stop;
   signal.addEventListener('abort', stop, {once:true});
   async function fill() {
     if (stopped || !buffer || performance.now() < retryAt) return;
@@ -4379,31 +4290,9 @@ function previewStream(video, file, seconds, quality, signal, failed) {
         return;
       }
       if (!response.ok) throw Error('preview part');
-      // 服务端给每个分片打了"源文件"标记。四路同播时, 只要拿到的分片不是本格这一路
-      // (任何竞态/复用/串位都会造成这种结果), 就地丢弃并让本格重挂, 绝不让别的摄像头
-      // 的画面进入这个 SourceBuffer。这是内容级校验, 不依赖流程是否写对。
-      const srcTag = response.headers.get('X-Preview-Src') || '';
-      const wantSrc = String(file.f || String(file.url).split('/').pop() || '');
-      if (srcTag && wantSrc && srcTag !== wantSrc) {
-        readingPart = false;
-        // 连续拿到不属于本格的画面, 说明这一格的绑定已经坏了: 重挂这一路。
-        const miss = (+video.dataset.srcMismatch || 0) + 1;
-        video.dataset.srcMismatch = String(miss);
-        if (miss >= 3) {
-          video.dataset.srcMismatch = '0';
-          try { retryCamera(myCam); } catch (e) {}
-        }
-        retryAt = performance.now() + 200;
-        return;
-      }
       const data = await response.arrayBuffer();
       readingPart = false;
       if (request.signal.aborted || signal.aborted) return;
-      // 下载期间 video 可能已被 showClip 换到另一个源文件, 或者已经起了新的
-      // 分片流; 这个分片属于旧文件, 绝不能 append, 否则两种录像的画面会在这个
-      // buffer 里 2 秒交替闪现。cam 一并校验: 元素被换给别的摄像头后旧流也写不进来。
-      if (video._mseToken !== token || video._mseOwner !== ownerUrl ||
-          video.dataset.fileUrl !== ownerUrl || video.dataset.cam !== myCam) return;
       buffer.timestampOffset = index * seconds;
       try {
         buffer.appendBuffer(data);
@@ -4500,53 +4389,25 @@ function staleOn(v, target) {
   // 新一轮等待: 作废上一轮的回调/计时器, 避免它提前撤掉本轮遮罩。
   if (v._staleDone != null) v._staleDone = false;
   v._staleTarget = typeof target === 'number' ? target : (Number(v.dataset.seekTarget) || v.currentTime || 0);
-  v._staleStart = performance.now();
-  // 记录挂载时刻已呈现的帧数: 旧帧的 mediaTime 可能已经 >= 目标(比如 seek 到 0
-  // 而旧帧停在后面), 只看 mediaTime 会把旧帧当新帧放行。必须等本视频元素真正
-  // 新呈现一帧, 且该帧时间落在目标附近。
-  const frameCount = () => {
-    try {
-      const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
-      return q && typeof q.totalVideoFrames === 'number' ? q.totalVideoFrames : null;
-    } catch (e) { return null; }
-  };
-  v._staleBaseFrames = frameCount();
   if (v._staleTimer) { clearTimeout(v._staleTimer); v._staleTimer = null; }
   if (v._staleCb != null && typeof v.cancelVideoFrameCallback === 'function') {
     try { v.cancelVideoFrameCallback(v._staleCb); } catch (e) {}
     v._staleCb = null;
   }
   m.classList.add('on');
-  // 门控与遮罩同步开启: 旧帧连 video 元素本身都不可见, 遮罩再被误撤也不会露旧镜头。
-  v.dataset.frameGate = '0';
-  v._staleSawSignal = false;
-  const sawSignal = () => { v._staleSawSignal = true; };
-  v.addEventListener('loadeddata', sawSignal, {once:true});
-  v.addEventListener('seeked', sawSignal, {once:true});
   const finish = () => {
     if (v._staleDone) return;
     v._staleDone = true; v._staleCb = null;
     if (v._staleTimer) { clearTimeout(v._staleTimer); v._staleTimer = null; }
     if (m.isConnected) m.classList.remove('on');
-    delete v.dataset.frameGate;
   };
   v._staleFinish = finish;
-  const frameIsNew = meta => {
-    const pf = meta && typeof meta.presentedFrames === 'number' ? meta.presentedFrames : frameCount();
-    return pf == null || v._staleBaseFrames == null ? true : pf > v._staleBaseFrames;
-  };
-  const timeIsTarget = meta => {
-    const mt = meta && meta.mediaTime;
-    // 目标时间可能因片长未知而大于实际时长(loadedmetadata 时会钳制), 留一段容差。
-    // 关键: 旧帧的 mediaTime 可能本来就 >= 目标(seek 到 0 而旧帧停在 5s), 只判
-    // "到达目标"会把旧帧放行, 必须同时限制上界。
-    return typeof mt === 'number' && isFinite(mt) &&
-           mt >= v._staleTarget - 0.4 && mt <= v._staleTarget + 2.0;
-  };
   if (typeof v.requestVideoFrameCallback === 'function') {
     const step = (now, meta) => {
       if (v._staleDone) return;
-      if (frameIsNew(meta) && timeIsTarget(meta)) { finish(); return; }
+      const mt = meta && meta.mediaTime;
+      // 只有呈现帧确实来到目标位置才算新帧; 否则继续等下一帧。
+      if (typeof mt === 'number' && isFinite(mt) && mt >= v._staleTarget - 0.4) { finish(); return; }
       try { v._staleCb = v.requestVideoFrameCallback(step); } catch (e) { finish(); }
     };
     try { v._staleCb = v.requestVideoFrameCallback(step); } catch (e) {}
@@ -4557,18 +4418,8 @@ function staleOn(v, target) {
   v.addEventListener('error', finish, {once:true});
   const waitFrame = () => {
     if (v._staleDone) return;
-    const age = performance.now() - v._staleStart;
-    const noRvfc = typeof v.requestVideoFrameCallback !== 'function';
-    if (v.readyState >= 2 && v.videoWidth > 0 && age >= 400) {
-      const frames = frameCount();
-      const hasNew = frames == null || v._staleBaseFrames == null || frames > v._staleBaseFrames;
-      // 无 rvfc(iOS Safari 等): readyState 只说明"有当前帧数据", 不能证明新镜头
-      // 已呈现。必须等 loadeddata/seeked 真的到来 + 至少 1 秒, 才允许露出画面。
-      if (noRvfc) {
-        if ((v._staleSawSignal && age >= 1000) || age > 20000) { finish(); return; }
-      } else if (hasNew || age > 20000) { finish(); return; }
-    }
-    v._staleTimer = setTimeout(waitFrame, 300);
+    if (v.readyState >= 2 && v.videoWidth > 0) finish();
+    else v._staleTimer = setTimeout(waitFrame, 2000);
   };
   v._staleTimer = setTimeout(waitFrame, 6000);
 }
@@ -4580,34 +4431,10 @@ function staleOffIfCurrent(v) {
   const cell = v.parentElement;
   const m = cell && cell.querySelector('.stale');
   if (!m || !m.classList.contains('on')) return;
-  // 无 rvfc 的浏览器也要等真正新呈现的帧, 不能让旧帧靠 readyState 误撤。
-  // loadeddata/seeked 都没来过就撤罩 = 直接把旧帧放出来, 必须等信号 + 1 秒。
-  if (!v._staleSawSignal) return;
-  if (v._staleStart && performance.now() - v._staleStart < 1000) return;
-  if (v._staleBaseFrames != null) {
-    try {
-      const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
-      if (q && typeof q.totalVideoFrames === 'number' && q.totalVideoFrames <= v._staleBaseFrames) return;
-    } catch (e) {}
-  }
   if (v.readyState >= 2 && !v.seeking && !v.dataset.positioning && !v.dataset.startBuffer &&
       v.videoWidth > 0 && (!v.dataset.mse || hasPreviewLead(v))) {
-    if (v._staleFinish) v._staleFinish(); else { m.classList.remove('on'); delete v.dataset.frameGate; }
+    if (v._staleFinish) v._staleFinish(); else m.classList.remove('on');
   }
-}
-
-// 所有 JS 主动 seek 都必须走这里。以前多摄像头同步/播放纠偏直接写 currentTime,
-// 解码器在下一帧到来前继续显示旧镜头 -> 播放中周期性闪出上一事件画面。
-function maskedSeek(v, target, gateThreshold = 0.02) {
-  if (!v || !isFinite(target)) return;
-  const t = Math.max(0, Math.min(target, v.duration || target));
-  const delta = Math.abs(v.currentTime - t);
-  if (delta <= 0.02) return;
-  // 微调(< gateThreshold)不反复重置遮罩, 否则会一直黑屏; 明显跳转必须门控。
-  if (delta >= gateThreshold && v._staleDone !== false) staleOn(v, t);
-  else if (v._staleDone === false) v._staleTarget = t;
-  v.dataset.seekTarget = String(t);
-  v.currentTime = t;
 }
 
 async function prepareNext() {
@@ -4745,7 +4572,8 @@ function syncOverview(videos) {
     const target = bufferedPosition(v, overviewPosition);
     if (v.readyState >= 1 && !v.dataset.positioning && !v.seeking &&
         (Math.abs(v.currentTime - target) > .04 || v.currentTime < target && target !== overviewPosition)) {
-      maskedSeek(v, target, 0.12);
+      v.dataset.seekTarget = String(target);
+      v.currentTime = target;
     }
   }
   if (playing.some(v => v.seeking || v.dataset.positioning ||
@@ -4823,14 +4651,6 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
     v.dataset.positioning = '1';
   }
   cell.prepend(v);
-  // 一个格子只允许一个 video: 复用/预取的元素若和残留元素叠在一起, 就会两路同时
-  // 在画, 看起来就是画面在两段录像之间来回切。
-  [...cell.querySelectorAll('video')].forEach(other => {
-    if (other === v) return;
-    other.onerror = other.onended = null;
-    releaseVideo(other);
-    other.remove();
-  });
   // 新挂载的视频在真实首帧解码呈现前, 浏览器(iOS 尤其)会继续显示上一次的旧帧。
   // 先看截图证据: 三个不同事件/不同镜头显示逐像素相同的同一帧。这里首帧未到就
   // 盖住, 由 requestVideoFrameCallback 确认是新帧后才撤, 杜绝旧帧串台。
@@ -4858,12 +4678,7 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
       // A pending camera may have been scrubbed backwards since it was mounted,
       // or a late live camera may arrive while healthy peers have advanced past the last tick.
       const pos = Math.min(playbackOffset(), Math.max(0, length - 0.001));
-      maskedSeek(v, pos, 0.02);
-      // 挂载时片长未知, 目标可能大于实际时长; 元数据到达后钳制, 否则 rvfc
-      // 永远等不到接近目标的帧, 遮罩只能靠兜底撤掉而露出旧帧。
-      if (v._staleDone === false && Number.isFinite(length) && typeof v._staleTarget === 'number') {
-        v._staleTarget = Math.min(v._staleTarget, Math.max(0, length - 0.2));
-      }
+      if (Math.abs(v.currentTime - pos) > 0.025) v.currentTime = pos;
     }
     delete v.dataset.positioning;
     v.playbackRate = baseRate;
@@ -4887,10 +4702,8 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
     if (v.dataset.mse) {
       v.dataset.startBuffer = '1';
       v.pause();
+      staleOn(v);
     }
-    // 普通 mp4(原画/非分片)等待数据时同样会保留解码器里的旧帧; 26.0.32 之前
-    // 只有 MSE 分支盖遮罩, 导致实时预览缓冲中一直显示上一镜头画面。
-    staleOn(v);
   };
   v.onended = () => {
     if (generation !== renderId) return;
@@ -4935,9 +4748,6 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
         const openParts = usesPreviewParts(file) ? (seconds, quality) => previewStream(v, file, seconds, quality, signal, streamFailed) : null;
         const url = await readySource(file, curQ, signal, openParts);
         if (signal.aborted) return;
-        // 异步期间这一格可能已经被别的片段/摄像头接管; 旧流程不许再写 src,
-        // 否则会把上一路的分片流挂到新格子的 video 上, 两格显示同一画面。
-        if (generation !== renderId || v.dataset.cam !== cam || v.dataset.fileUrl !== file.url) return;
         if (url) v.src = url;
         else setTimeout(() => { if (!signal.aborted) resolve(); }, 1500);
       } catch (e) { if (!signal.aborted) streamFailed(); }
@@ -4995,15 +4805,11 @@ function showClip(ix, offset, continuous = false, seekStartup = false, reuseExis
       const still = document.createElement('canvas');
       still.className = 'hold'; still.width = Math.min(640, last.videoWidth);
       still.height = Math.round(still.width * last.videoHeight / last.videoWidth);
-      // 关键: 绝不把上一帧真实画面画出来。之前 canvas.hold 画 last 的画面, 且它和
-      // .stale 遮罩同为 z-index:1、DOM 顺序还在遮罩之后, 等于把旧帧盖在遮罩上面,
-      // 遮罩判断再严也会闪出上一镜头(真机那辆白车)。只填深色占位, 层级也压到
-      // .stale 之下, 过渡期间宁可黑一下也不暴露旧画面。
-      const ctx = still.getContext('2d');
-      ctx.fillStyle = '#111418';
-      ctx.fillRect(0, 0, still.width, still.height);
+      still.getContext('2d').drawImage(last, 0, 0, still.width, still.height);
       incoming.after(still);
-      // 占位层只用于极短的切换过渡。多重就绪事件 + 超时兜底移除。
+      // 占位帧只用于极短的切换过渡。旧实现只等 loadeddata/error, 新段首帧迟迟不来时
+      // (原画要大下载、低清要后台转码十几秒)旧帧会一直盖在上面, 进度条已到新段而画面
+      // 仍是上一段 -> 看起来就是"缓冲中出现无关画面帧"。多重就绪事件 + 超时兜底移除。
       let holdTimer = null;
       const clearHold = () => {
         if (!still.isConnected) return;
@@ -5027,9 +4833,6 @@ function showClip(ix, offset, continuous = false, seekStartup = false, reuseExis
   grid.replaceChildren(...cells);
   grid.classList.remove('loading');
   grid.classList.toggle('one', cells.length === 1);
-  // 兜底: 播放器里除了这批格子之外不允许留下任何 video 元素。
-  purgeStrayVideos(cells);
-  pictureCheckAt = 0; pictureRepairs = 0;
   layoutPlayer();
   cameraBar();
   renderInfo();
@@ -5523,16 +5326,7 @@ function addLiveCameras(previous) {
   const files = new Map(group.vids.map(file => [file.cam, file]));
   const oldFiles = new Map(previous.vids.map(file => [file.cam, file]));
   const grid = byId('vgrid');
-  // 同一摄像头只允许一个格子。旧实现用 new Map(children) 建表, 同一 cam 的重复
-  // 格子会被 Map 悄悄吞掉: 它既不会被清理也不会被重挂, 于是 grid 里多出一个格子,
-  // layoutPlayer 按 children.length 算行列 -> 2x2 变 2x3, 四路画面被挤小重排,
-  // 用户看到的就是"画面错乱 / 前视格子里冒出别人的车"。这里显式去重。
-  const cells = new Map();
-  for (const cell of [...grid.children]) {
-    const cam = cell.dataset.cam;
-    if (cells.has(cam)) { cell.remove(); continue; }
-    cells.set(cam, cell);
-  }
+  const cells = new Map([...grid.children].map(cell => [cell.dataset.cam, cell]));
   const channels = camSel === 'all' ? allCameras : [camSel];
   for (const [camera, cell] of cells) {
     if (!channels.includes(camera) || (cell.querySelector('video') && oldFiles.get(camera)?.url !== files.get(camera)?.url)) {
@@ -5614,9 +5408,7 @@ async function liveTick(force = true) {
       const visibleFiles = clip => clip.vids.filter(v => camSel === 'all' || v.cam === camSel).map(v => v.url).join();
       if ((camSel === 'all' && addedCamera !== allCameras.join(',')) || visibleFiles(current) !== visibleFiles(currentClip())) {
         dropPrefetch();
-        // 仍然对得上同一路文件的 video 直接复用: 每次轮询都重挂会重新起流, 新旧
-        // 两条流叠在一起, 画面就在两份录像之间来回闪。
-        if (!addLiveCameras(current)) showClip(curClipIx, playbackOffset(), false, false, true);
+        if (!addLiveCameras(current)) showClip(curClipIx, playbackOffset());
       }
     }
     loadGapEvidence();
@@ -6024,12 +5816,13 @@ function seekWall(target, direction = 1) {
       if (v.dataset.mse && !hasPreviewLead(v, offset)) {
         v.dataset.startBuffer = '1';
         v.pause();
+        staleOn(v);
         status.classList.add('buffering');
         status.textContent = '缓冲中…';
       } else delete v.dataset.startBuffer;
       const target = bufferedPosition(v, Math.min(offset, v.duration));
-      // 任何 seek 都可能让解码器继续显示旧帧; 普通 mp4 也一样要盖遮罩。
-      maskedSeek(v, target, 0.05);
+      v.dataset.seekTarget = String(target);
+      v.currentTime = target;
       status.hidden = !v.dataset.startBuffer;
       if (wantedPlay) tryPlay(v);
     });
@@ -6049,8 +5842,6 @@ function advanceClip() {
 }
 
 function tick() {
-  // 每秒自检: 播放器里只能有一条录像在画, 发现叠加/换错片段就地重建那一格。
-  enforceSinglePicture();
   if (!curClips.length || atEnd) return;
   const now = performance.now(), elapsed = (now - lastTick) / 1000;
   lastTick = now;
@@ -6080,7 +5871,8 @@ function tick() {
       if (Math.abs(diff) > 0.45) {
         const target = Math.min(clipOffset, v.duration || clipOffset);
         if (v.dataset.mse ? hasPreviewLead(v, target) : (!v.dataset.parts || hasBufferedTime(v, target))) {
-          maskedSeek(v, target, 0.12);
+          v.currentTime = target;
+          v.dataset.seekTarget = String(target);
         }
       }
       v.playbackRate = baseRate * (Math.abs(diff) > 0.06 && Math.abs(diff) <= 0.45 ? Math.max(0.85, Math.min(1.15, 1 - diff * 0.45)) : 1);
@@ -6173,9 +5965,8 @@ function closePlayer() {
   if (document.fullscreenElement === document.documentElement) document.exitFullscreen().catch(() => {});
   closePlayback(); liveMode = false;
   // 关闭播放器时彻底释放解码器, 否则下次打开别的事件, iOS 会在新 src 首帧
-  // 解码出来前继续显示上一次的旧帧(跨事件串台的根源之一)。整棵 player 都要清,
-  // 不只是 vgrid 里的: 任何脱离格子的 video 都会继续解码并可能盖在画面上。
-  document.querySelectorAll('#player video').forEach(v => { try { releaseVideo(v); } catch (e) {} });
+  // 解码出来前继续显示上一次的旧帧(跨事件串台的根源之一)。
+  activeVideos().forEach(v => { try { releaseVideo(v); } catch (e) {} });
   byId('vgrid').replaceChildren();
   byId('player').classList.remove('open', 'expanded', 'library-open');
   byId('livep').hidden = true;
@@ -12837,12 +12628,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Preview-Next-Part", str(data))
             self.end_headers()
             return
-        # X-Preview-Src: 这片数据来自哪个源文件。四路同播时前端据此校验"分片是否属于
-        # 本格这一路", 任何竞态导致的错配都会被拒收, 不会把别人的画面写进本格 buffer。
         self._send(200, data, "video/mp2t" if transport == "ts" else "video/mp4",
-                   watch=playback_watch(query), cache="no-store",
-                   extra=(("X-Preview-Src", os.path.basename(fp)),
-                          ("X-Preview-Part", str(int(index)))))
+                   watch=playback_watch(query), cache="private, max-age=600")
 
     # ---- 认证 ----
     def _cookie(self, name):
@@ -12996,13 +12783,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         return True
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8", watch="", cache="", extra=None):
+    def _send(self, code, body, ctype="text/html; charset=utf-8", watch="", cache=""):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        if extra:
-            for key, val in extra:
-                self.send_header(key, val)
         # 页面/接口一律禁止缓存: 之前 HTML 没有任何缓存头, iOS Safari 会把旧页面留在内存里,
         # 升级后手机上仍然显示旧界面 (典型症状: 已经改了样式, 手机上还是老样子)
         if cache:
