@@ -149,5 +149,20 @@ class TestStaleFrameMask(unittest.TestCase):
         self.assertLess(int(m.group(1)), 1, "过渡层层级必须低于 .stale(z-index:1)")
 
 
+    def test_buffering_and_seek_cover_non_mse(self):
+        """普通 mp4 缓冲/seek 也要盖遮罩, 不能只在 MSE 分支盖。"""
+        i = self.text.find("v.onwaiting = () =>")
+        j = self.text.find("v.onended =", i)
+        block = self.text[i:j]
+        self.assertIn("status.textContent = '缓冲中…'", block)
+        self.assertIn("staleOn(v);", block)
+        # 遮罩调用必须在 if (v.dataset.mse) 块之外
+        mse_pos = block.find("if (v.dataset.mse) {")
+        stale_pos = block.find("staleOn(v);")
+        self.assertGreater(stale_pos, mse_pos)
+        self.assertIn("if (Math.abs(v.currentTime - target) > 0.05) staleOn(v, target)", self.text,
+                      "seek 到新位置也要盖遮罩")
+
+
 if __name__ == "__main__":
     unittest.main()

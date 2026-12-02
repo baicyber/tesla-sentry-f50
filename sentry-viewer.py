@@ -319,7 +319,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.32"
+APP_VERSION = "26.0.33"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4740,8 +4740,10 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
     if (v.dataset.mse) {
       v.dataset.startBuffer = '1';
       v.pause();
-      staleOn(v);
     }
+    // 普通 mp4(原画/非分片)等待数据时同样会保留解码器里的旧帧; 26.0.32 之前
+    // 只有 MSE 分支盖遮罩, 导致实时预览缓冲中一直显示上一镜头画面。
+    staleOn(v);
   };
   v.onended = () => {
     if (generation !== renderId) return;
@@ -5858,11 +5860,12 @@ function seekWall(target, direction = 1) {
       if (v.dataset.mse && !hasPreviewLead(v, offset)) {
         v.dataset.startBuffer = '1';
         v.pause();
-        staleOn(v);
         status.classList.add('buffering');
         status.textContent = '缓冲中…';
       } else delete v.dataset.startBuffer;
       const target = bufferedPosition(v, Math.min(offset, v.duration));
+      // 任何 seek 都可能让解码器继续显示旧帧; 普通 mp4 也一样要盖遮罩。
+      if (Math.abs(v.currentTime - target) > 0.05) staleOn(v, target);
       v.dataset.seekTarget = String(target);
       v.currentTime = target;
       status.hidden = !v.dataset.startBuffer;
