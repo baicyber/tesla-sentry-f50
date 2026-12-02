@@ -320,9 +320,10 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
 # 26.0.38 = 回退到 26.0.29 的播放器代码 (撤掉 26.0.31~26.0.37 全部改闪修复), 仅保留 26.0.30 的导出面板样式修复。
-# 26.0.39 = 在 26.0.38 基础上只改「分片内容归属」: URL 带一次性 nonce + no-store/Vary:* + X-Preview-Src,
-#           不碰任何播放时序/遮罩逻辑, 用于验证远程(WiFi)下闪别人画面是否为缓存/代理串包。
-APP_VERSION = "26.0.39"
+# 26.0.40 = 遮罩撤除改为「像素判据」: 只有屏幕上真正呈现的画面变了才撤。
+#           之前(26.0.29~30)靠 readyState>=2 / rvfc 的 mediaTime 撤罩, 但 iOS 在没有新帧、
+#           只有保留帧时这两项依旧"正常", 于是遮罩被提前撤掉, 露出那块固定旧画面。
+APP_VERSION = "26.0.40"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4385,6 +4386,35 @@ function makeVideo() {
 // MSE seek/分片切换时, 浏览器会保留上一次解码的帧, 甚至跨事件/跨镜头复用同一帧
 // (真机证据: 三个不同事件/不同镜头截图逐像素相同)。用不透明遮罩盖住, 只有
 // requestVideoFrameCallback 确认"呈现帧的 mediaTime 已到达 seek 目标"才撤除。
+// 把「此刻屏幕上真正显示的帧」缩成 40x24 灰度指纹。
+// 关键: drawImage(video) 取的是合成器当前呈现的那一帧, 不再依赖 readyState / mediaTime 这些
+// 元数据 —— iOS 在没有新帧时这两项照样"看起来正常"(readyState>=2, rvfc 的 mediaTime 也
+// 已经跳到 seek 目标), 26.0.30 的遮罩就是被这两条判据提前撤掉的。
+const SIG_W = 40, SIG_H = 24;
+function frameSig(v) {
+  if (!v || !v.videoWidth || !v.videoHeight) return null;
+  const c = v._sigCanvas || (v._sigCanvas = Object.assign(document.createElement('canvas'), {width:SIG_W, height:SIG_H}));
+  const g = c._sigCtx || (c._sigCtx = c.getContext('2d', {willReadFrequently:true}));
+  try { g.drawImage(v, 0, 0, SIG_W, SIG_H); } catch (e) { return null; }
+  let d;
+  try { d = g.getImageData(0, 0, SIG_W, SIG_H).data; } catch (e) { return null; }
+  const out = new Uint8Array(SIG_W * SIG_H);
+  let peak = 0;
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) {
+    out[j] = (d[i] * 77 + d[i + 1] * 151 + d[i + 2] * 28) >> 8;
+    if (out[j] > peak) peak = out[j];
+  }
+  // 全黑说明这一帧还没解出来(drawImage 画了个空白), 不能拿它当基准 ——
+  // 否则旧帧一出现就是"变化", 遮罩会被立刻撤掉。
+  return peak > 0 ? out : null;
+}
+function sigDiff(a, b) {
+  if (!a || !b || a.length !== b.length) return 999;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / a.length;
+}
+
 function staleOn(v, target) {
   if (!v) return;
   const cell = v.parentElement;
@@ -4407,39 +4437,37 @@ function staleOn(v, target) {
     if (m.isConnected) m.classList.remove('on');
   };
   v._staleFinish = finish;
-  if (typeof v.requestVideoFrameCallback === 'function') {
-    const step = (now, meta) => {
-      if (v._staleDone) return;
-      const mt = meta && meta.mediaTime;
-      // 只有呈现帧确实来到目标位置才算新帧; 否则继续等下一帧。
-      if (typeof mt === 'number' && isFinite(mt) && mt >= v._staleTarget - 0.4) { finish(); return; }
-      try { v._staleCb = v.requestVideoFrameCallback(step); } catch (e) { finish(); }
-    };
-    try { v._staleCb = v.requestVideoFrameCallback(step); } catch (e) {}
-  }
-  // 兜底: rvfc 长期不回调时, 只有视频确实解码出帧才撤; 慢速网络(手机 0.03MB/s)
-  // 首帧可能十几秒才到, 没帧就维持遮罩, 绝不提前露出旧帧。加载失败走 error 撤罩
-  // 露出"重试"按钮, 避免永久黑屏。
-  v.addEventListener('error', finish, {once:true});
-  const waitFrame = () => {
+  // 记录上遮罩那一刻屏幕上显示的帧(就是那块要挡住的旧帧), 之后只认像素变化。
+  v._staleSig = frameSig(v);
+  const maskedAt = performance.now();
+  const startAt = Number(v.currentTime) || 0;
+  const poll = () => {
     if (v._staleDone) return;
-    if (v.readyState >= 2 && v.videoWidth > 0) finish();
-    else v._staleTimer = setTimeout(waitFrame, 2000);
+    const sig = frameSig(v);
+    if (v._staleSig == null) {
+      // 之前完全没有帧(黑), 现在有帧了: 记为基准, 等它下一次变化再撤。
+      if (sig) v._staleSig = sig;
+    } else if (sig) {
+      const diff = sigDiff(sig, v._staleSig);
+      // 场景切换/新帧到达才会有明显差异; 同一旧帧被反复呈现时 diff 恒为 0。
+      const advanced = Math.abs((Number(v.currentTime) || 0) - startAt);
+      if (diff >= 4 || (diff >= 1.2 && advanced >= 2 && v.readyState >= 3)) {
+        finish();
+        return;
+      }
+    }
+    // 兜底: 静止画面可能长时间像素不变, 但绝不能永久黑屏。
+    if (performance.now() - maskedAt >= 20000) { finish(); return; }
+    v._staleTimer = setTimeout(poll, 150);
   };
-  v._staleTimer = setTimeout(waitFrame, 6000);
+  v.addEventListener('error', finish, {once:true});
+  v._staleTimer = setTimeout(poll, 150);
 }
 function staleOffIfCurrent(v) {
-  // 支持 rvfc 时完全由呈现帧的 mediaTime 决定, 避免旧帧 timeupdate 误撤。
-  if (!v) return;
-  if (typeof v.requestVideoFrameCallback === 'function') return;
-  if (v._staleDone) return;
-  const cell = v.parentElement;
-  const m = cell && cell.querySelector('.stale');
-  if (!m || !m.classList.contains('on')) return;
-  if (v.readyState >= 2 && !v.seeking && !v.dataset.positioning && !v.dataset.startBuffer &&
-      v.videoWidth > 0 && (!v.dataset.mse || hasPreviewLead(v))) {
-    if (v._staleFinish) v._staleFinish(); else m.classList.remove('on');
-  }
+  // 遮罩一律由 staleOn 里的像素轮询撤除。
+  // 这里原本按 timeupdate/seeked/readyState 撤罩 —— 那正是旧帧被露出来的漏洞:
+  // 合成器还在显示保留帧, 但元素的元数据早已"就绪"。保留函数只为兼容老调用点。
+  return;
 }
 
 async function prepareNext() {
@@ -4812,20 +4840,44 @@ function showClip(ix, offset, continuous = false, seekStartup = false, reuseExis
       still.height = Math.round(still.width * last.videoHeight / last.videoWidth);
       still.getContext('2d').drawImage(last, 0, 0, still.width, still.height);
       incoming.after(still);
-      // 占位帧只用于极短的切换过渡。旧实现只等 loadeddata/error, 新段首帧迟迟不来时
-      // (原画要大下载、低清要后台转码十几秒)旧帧会一直盖在上面, 进度条已到新段而画面
-      // 仍是上一段 -> 看起来就是"缓冲中出现无关画面帧"。多重就绪事件 + 超时兜底移除。
-      let holdTimer = null;
-      const clearHold = () => {
-        if (!still.isConnected) return;
+      // 占位帧只用于极短的切换过渡。撤除条件同样必须是"新画面真的出现了",
+      // 而不是等事件/超时 —— 否则撤掉占位后露出的仍是同一块保留帧, 看起来就是闪旧画面。
+      let holdTimer = null, holdDone = false;
+      const holdSig = (() => {
+        try {
+          const c = document.createElement('canvas'); c.width = SIG_W; c.height = SIG_H;
+          const g = c.getContext('2d', {willReadFrequently:true});
+          g.drawImage(last, 0, 0, SIG_W, SIG_H);
+          const d = g.getImageData(0, 0, SIG_W, SIG_H).data, out = new Uint8Array(SIG_W * SIG_H);
+          for (let i = 0, j = 0; i < d.length; i += 4, j++) out[j] = (d[i] * 77 + d[i + 1] * 151 + d[i + 2] * 28) >> 8;
+          return out;
+        } catch (e) { return null; }
+      })();
+      const dropHold = () => {
+        if (holdDone) return;
+        holdDone = true;
         if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
         still.classList.add('fade');
         setTimeout(() => still.remove(), 360);
       };
-      ['loadeddata', 'canplay', 'playing', 'timeupdate', 'seeked'].forEach(ev =>
-        incoming.addEventListener(ev, clearHold, {once:true}));
-      incoming.addEventListener('error', clearHold, {once:true});
-      holdTimer = setTimeout(clearHold, 800);
+      const clearHold = () => {
+        if (holdDone || !still.isConnected) return;
+        const sig = frameSig(incoming);
+        if (!sig) return;
+        if (holdSig && sigDiff(sig, holdSig) < 3) return;   // 还是那块旧帧, 继续盖
+        dropHold();
+      };
+      ['loadeddata', 'canplay', 'playing', 'timeupdate', 'seeked', 'error'].forEach(ev =>
+        incoming.addEventListener(ev, clearHold));
+      const holdStart = performance.now();
+      const holdPoll = () => {
+        if (holdDone) return;
+        clearHold();
+        if (holdDone) return;
+        if (performance.now() - holdStart >= 6000) { dropHold(); return; }
+        holdTimer = setTimeout(holdPoll, 150);
+      };
+      holdTimer = setTimeout(holdPoll, 100);
     }
     return cell;
   });
