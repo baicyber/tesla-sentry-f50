@@ -136,5 +136,18 @@ class TestStaleFrameMask(unittest.TestCase):
         self.assertIn("q.totalVideoFrames <= v._staleBaseFrames", block)
 
 
+    def test_hold_does_not_paint_old_frame(self):
+        """连续播放的过渡层不能再把上一帧真实画面画出来。"""
+        i = self.text.find("const still = document.createElement('canvas')")
+        j = self.text.find("holdTimer = setTimeout", i)
+        block = self.text[i:j]
+        self.assertNotIn("drawImage(last", block,
+                         "过渡 canvas 画上一帧真实画面会在遮罩撤掉后闪出旧镜头")
+        self.assertIn("fillRect", block, "过渡 canvas 应只填深色占位")
+        m = re.search(r"\.player \.vcell canvas\.hold \{[^}]*z-index:(\d+)", self.text)
+        self.assertIsNotNone(m)
+        self.assertLess(int(m.group(1)), 1, "过渡层层级必须低于 .stale(z-index:1)")
+
+
 if __name__ == "__main__":
     unittest.main()

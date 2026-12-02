@@ -319,7 +319,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.31"
+APP_VERSION = "26.0.32"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -2091,7 +2091,7 @@ body.watching { overflow:hidden; }
 @keyframes show-buffering { from { visibility:hidden; } to { visibility:visible; } }
 .player .cload button { pointer-events:auto; padding:6px; }
 /* 跨段占位最后一帧: 只做短暂平滑过渡, 必须淡出, 不能长期盖住新段的错误旧画面 */
-.player .vcell canvas.hold { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; pointer-events:none; z-index:1; }
+.player .vcell canvas.hold { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; pointer-events:none; z-index:0; }
 .player .vcell canvas.hold.fade { animation:hold-fade .35s ease forwards; }
 @keyframes hold-fade { to { opacity:0; } }
 /* MSE seek/分片切换时, 浏览器会保留解码器里的旧帧直到新帧到位。若旧帧恰好是
@@ -4843,11 +4843,15 @@ function showClip(ix, offset, continuous = false, seekStartup = false, reuseExis
       const still = document.createElement('canvas');
       still.className = 'hold'; still.width = Math.min(640, last.videoWidth);
       still.height = Math.round(still.width * last.videoHeight / last.videoWidth);
-      still.getContext('2d').drawImage(last, 0, 0, still.width, still.height);
+      // 关键: 绝不把上一帧真实画面画出来。之前 canvas.hold 画 last 的画面, 且它和
+      // .stale 遮罩同为 z-index:1、DOM 顺序还在遮罩之后, 等于把旧帧盖在遮罩上面,
+      // 遮罩判断再严也会闪出上一镜头(真机那辆白车)。只填深色占位, 层级也压到
+      // .stale 之下, 过渡期间宁可黑一下也不暴露旧画面。
+      const ctx = still.getContext('2d');
+      ctx.fillStyle = '#111418';
+      ctx.fillRect(0, 0, still.width, still.height);
       incoming.after(still);
-      // 占位帧只用于极短的切换过渡。旧实现只等 loadeddata/error, 新段首帧迟迟不来时
-      // (原画要大下载、低清要后台转码十几秒)旧帧会一直盖在上面, 进度条已到新段而画面
-      // 仍是上一段 -> 看起来就是"缓冲中出现无关画面帧"。多重就绪事件 + 超时兜底移除。
+      // 占位层只用于极短的切换过渡。多重就绪事件 + 超时兜底移除。
       let holdTimer = null;
       const clearHold = () => {
         if (!still.isConnected) return;
