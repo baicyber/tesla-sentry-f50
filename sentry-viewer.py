@@ -326,7 +326,13 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 26.0.41 = 补三个漏点: ①四路同步纠偏的 seek 未上遮罩 ②onwaiting 在 startBuffer/seeking
 #           状态直接 return 不上遮罩 ③去掉"超时撤罩", 改为降频持续等(漏旧帧比黑屏更糟);
 #           顶栏加版本号徽标, 截图即可确认跑的是哪个构建。
-APP_VERSION = "26.0.41"
+# 26.0.43 = 26.0.41 + 列表封面(/thumb)改为 no-cache + ETag 可复验。
+#           旧版对封面发 Cache-Control: max-age=604800 且无 ETag/Last-Modified, 手机浏览器
+#           会把一张封面硬缓存 7 天, 期间服务端删掉重生成也无效(浏览器根本不发请求),
+#           表现就是「封面清了、换了, 还是那张旧画面」。
+#           注: 设备上曾用 26.0.42 编号装过「26.0.30 + 仅此封面修复」的临时版,
+#           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
+APP_VERSION = "26.0.43"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -13604,6 +13610,23 @@ class Handler(BaseHTTPRequestHandler):
         if not out:
             self._send(404, b"no thumb")
             return
+        # 封面必须可复验。旧版发 max-age=604800 且不带 ETag/Last-Modified, 手机浏览器
+        # 会把这一张封面钉在本地 7 天, 期间服务端删缓存/重生成都无效(浏览器根本不发请求),
+        # 表现就是「封面清了、视频换了, 还是那张旧画面」。
+        # 现在用 ETag(mtime_ns + size) + no-cache: 内容没变回 304(几百字节), 一变立刻拿新图。
+        etag = ""
+        try:
+            tst = os.stat(out)
+            etag = '"%x-%x"' % (int(tst.st_mtime_ns), tst.st_size)
+        except OSError:
+            pass
+        if etag and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         try:
             with open(out, "rb") as f:
                 data = f.read()
@@ -13613,7 +13636,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "max-age=604800")
+        self.send_header("Cache-Control", "no-cache")
+        if etag:
+            self.send_header("ETag", etag)
         self.end_headers()
         try:
             self.wfile.write(data)
