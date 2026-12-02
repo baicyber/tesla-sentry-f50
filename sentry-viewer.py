@@ -323,7 +323,10 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 26.0.40 = 遮罩撤除改为「像素判据」: 只有屏幕上真正呈现的画面变了才撤。
 #           之前(26.0.29~30)靠 readyState>=2 / rvfc 的 mediaTime 撤罩, 但 iOS 在没有新帧、
 #           只有保留帧时这两项依旧"正常", 于是遮罩被提前撤掉, 露出那块固定旧画面。
-APP_VERSION = "26.0.40"
+# 26.0.41 = 补三个漏点: ①四路同步纠偏的 seek 未上遮罩 ②onwaiting 在 startBuffer/seeking
+#           状态直接 return 不上遮罩 ③去掉"超时撤罩", 改为降频持续等(漏旧帧比黑屏更糟);
+#           顶栏加版本号徽标, 截图即可确认跑的是哪个构建。
+APP_VERSION = "26.0.41"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -1638,8 +1641,10 @@ html[data-theme="light"] .tab.active { background:#17191c; color:#fff; }
 .ptop .pdl { margin-left:auto; }
 .ptitle { flex:1; min-width:0; text-align:center; font-size:12.5px; font-weight:600; color:var(--muted);
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
-.pback { background:none; border:none; color:var(--text); font-size:16.5px; cursor:pointer; padding:6px 4px; white-space:nowrap; }
-.pdl { background:none; border:none; color:var(--text); font-size:19px; cursor:pointer; padding:6px 8px; }
+/* 版本号徽标: 让每一张截图自己说明跑的是哪个构建, 省掉"你到底刷没刷新"的反复 */
+.pver { flex:none; font-size:10.5px; color:var(--muted); opacity:.8; letter-spacing:.2px;
+  font-variant-numeric:tabular-nums; user-select:text; }
+.pback { background:none; border:none; color:var(--text); font-size:16.5px; cursor:pointer; padding:6px 4px; white-space:nowrap; }.pdl { background:none; border:none; color:var(--text); font-size:19px; cursor:pointer; padding:6px 8px; }
 .pscroll { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; padding:2px 14px 14px; display:flex; flex-direction:column; gap:12px; }
 .pscroll > * { flex:0 0 auto; }
 .vwrap { position:relative; border-radius:14px; overflow:hidden; max-width:980px; width:100%; margin:0 auto; background:var(--stage); }
@@ -2639,6 +2644,7 @@ body.settings-open { overflow:hidden; }
     <button class="list-toggle" onclick="toggleLibrary()" aria-label="录像列表" aria-controls="watch-list" aria-expanded="true"><svg class="ic"><use href="#i-folder"/></svg></button>
     <button class="pback" onclick="closePlayer()">‹ 返回</button>
     <span class="ptitle" id="ptitle"></span>
+    <span class="pver" id="pver" title="查看器版本">v__APP_VER__</span>
     <button class="pdl" onclick="openExport()" title="导出"><svg class="ic"><use href="#i-download"/></svg></button>
   </div>
   <div class="pscroll">
@@ -4444,6 +4450,7 @@ function staleOn(v, target) {
   const poll = () => {
     if (v._staleDone) return;
     const sig = frameSig(v);
+    const elapsed = performance.now() - maskedAt;
     if (v._staleSig == null) {
       // 之前完全没有帧(黑), 现在有帧了: 记为基准, 等它下一次变化再撤。
       if (sig) v._staleSig = sig;
@@ -4455,10 +4462,14 @@ function staleOn(v, target) {
         finish();
         return;
       }
+    } else if (v.readyState >= 3 && Math.abs((Number(v.currentTime) || 0) - startAt) >= 1.5) {
+      // 极少数情况下 canvas 取不到画面, 但元素确实在播放 -> 只能信任播放状态。
+      finish();
+      return;
     }
-    // 兜底: 静止画面可能长时间像素不变, 但绝不能永久黑屏。
-    if (performance.now() - maskedAt >= 20000) { finish(); return; }
-    v._staleTimer = setTimeout(poll, 150);
+    // 绝不因超时撤罩: 露出保留帧比黑屏更糟。长时间不变就降频继续等,
+    // 一旦像素真的变了立刻撤(静止画面黑一会儿是可以接受的, 闪别人的画面不行)。
+    v._staleTimer = setTimeout(poll, elapsed >= 3000 ? 500 : 150);
   };
   v.addEventListener('error', finish, {once:true});
   v._staleTimer = setTimeout(poll, 150);
@@ -4606,6 +4617,9 @@ function syncOverview(videos) {
     if (v.readyState >= 1 && !v.dataset.positioning && !v.seeking &&
         (Math.abs(v.currentTime - target) > .04 || v.currentTime < target && target !== overviewPosition)) {
       v.dataset.seekTarget = String(target);
+      // 四路同步纠偏本身也是一次 seek。目标位置还没缓冲到时, seek 会让 iOS 重新呈现
+      // "上一块解码帧"(常常是别路的画面) —— 这里先盖住, 由 staleOn 按像素判断何时撤。
+      if (typeof staleOn === 'function' && !hasBufferedTime(v, target)) staleOn(v, target);
       v.currentTime = target;
     }
   }
@@ -4730,12 +4744,14 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
     // A queued waiting event can arrive after decoding recovered or the clip changed.
     if (generation !== renderId || !wantedPlay || v.readyState >= 3) return;
     if (camSel === 'all') holdOverview();
+    // 只要真的在等数据就先盖住 —— 包括已经处于 startBuffer / seeking 的情况。
+    // 之前这两种状态直接 return, 遮罩不上, 这一路会把上一次的解码帧一直显示着。
+    if (v.dataset.mse) staleOn(v);
     if (v.dataset.startBuffer || (v.dataset.mse && v.seeking)) return;
     status.textContent = '缓冲中…'; status.hidden = false;
     if (v.dataset.mse) {
       v.dataset.startBuffer = '1';
       v.pause();
-      staleOn(v);
     }
   };
   v.onended = () => {

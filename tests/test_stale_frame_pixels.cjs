@@ -122,13 +122,16 @@ function masked(v) { return v._classes.has('on'); }
   assert.ok(masked(v), 'staleOffIfCurrent 不得撤罩');
 }
 
-// 4) 静止画面兜底: 20s 后必须撤, 不能永久黑屏
+// 4) 长时间同一帧: 不撤罩(降频继续等), 后面真的变了立刻撤
 {
   const h = harness();
   const v = makeVideo();
   h.ctx.__on(v, 0);
-  for (let i = 0; i < 200 && masked(v); i++) h.step(160);
-  assert.ok(!masked(v), '超时兜底撤罩');
+  for (let i = 0; i < 60; i++) h.step(400);     // 约 24s, 一直同一帧
+  assert.ok(masked(v), '超时不能撤罩 —— 露出保留帧比黑屏更糟');
+  h.frame.value = 30;
+  h.step(600);
+  assert.ok(!masked(v), '降频轮询也要能捕捉到之后的画面变化');
 }
 
 // 5) 上遮罩时还没有任何帧 -> 第一帧只作基准, 不变就不撤
