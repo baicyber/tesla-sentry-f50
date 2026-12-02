@@ -320,8 +320,9 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
 # 26.0.38 = 回退到 26.0.29 的播放器代码 (撤掉 26.0.31~26.0.37 全部改闪修复), 仅保留 26.0.30 的导出面板样式修复。
-# 版本号必须大于 26.0.37, 否则设备 OTA 会判定为旧版不肯更新。
-APP_VERSION = "26.0.38"
+# 26.0.39 = 在 26.0.38 基础上只改「分片内容归属」: URL 带一次性 nonce + no-store/Vary:* + X-Preview-Src,
+#           不碰任何播放时序/遮罩逻辑, 用于验证远程(WiFi)下闪别人画面是否为缓存/代理串包。
+APP_VERSION = "26.0.39"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4142,7 +4143,11 @@ async function readySource(file, quality, signal, openParts) {
 
 function previewStream(video, file, seconds, quality, signal, failed) {
   video.dataset.parts = '1';
-  const params = new URLSearchParams({file:file.url, q:quality, watch:watchId});
+  // 每个视频元素一个一次性 nonce: 分片 URL 不与上一次挂载/上一个格子重复。
+  // 远程(WiFi 公网)下并发高、连接复用频繁时, 浏览器或中间代理的媒体缓存会把别人的
+  // 分片命中到这一路; URL 带 nonce + 服务端 no-store/Vary:* 后缓存不可能再复用。
+  const partNonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const params = new URLSearchParams({file:file.url, q:quality, watch:watchId, n:partNonce});
   const mime = previewMime(quality);
   if (!supportsPreviewMse(quality)) {
     params.set('at', String(clipOffset));
@@ -12584,6 +12589,10 @@ class Handler(BaseHTTPRequestHandler):
                         "#EXT-X-TARGETDURATION:%d" % seconds, "#EXT-X-MEDIA-SEQUENCE:0",
                         "#EXT-X-START:TIME-OFFSET=%.4f,PRECISE=YES" % at]
             fields = {"file": url, "q": quality}
+            # 把前端的一次性 nonce 透传给每个 part: 同一次挂载内 URL 固定, 但换挂载/换格子
+            # 就变, 缓存无法跨路复用 (iOS HLS 路径同样吃到 no-store + Vary:*)。
+            if query.get("n"):
+                fields["n"] = query.get("n")[0]
             watch = playback_watch(query)
             if watch:
                 fields["watch"] = watch
@@ -12629,7 +12638,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self._send(200, data, "video/mp2t" if transport == "ts" else "video/mp4",
-                   watch=playback_watch(query), cache="private, max-age=600")
+                   watch=playback_watch(query), cache="no-store, no-transform",
+                   extra={"Vary": "*", "X-Preview-Src": os.path.basename(fp), "X-Preview-Part": index})
 
     # ---- 认证 ----
     def _cookie(self, name):
@@ -12783,7 +12793,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         return True
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8", watch="", cache=""):
+    def _send(self, code, body, ctype="text/html; charset=utf-8", watch="", cache="", extra=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -12795,6 +12805,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Pragma", "no-cache")
             self.send_header("Expires", "0")
+        for key, value in (extra or {}).items():
+            self.send_header(key, str(value))
         self.end_headers()
         if watch:
             view = memoryview(body)
