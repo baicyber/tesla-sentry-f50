@@ -332,7 +332,9 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           表现就是「封面清了、换了, 还是那张旧画面」。
 #           注: 设备上曾用 26.0.42 编号装过「26.0.30 + 仅此封面修复」的临时版,
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
-APP_VERSION = "26.0.43"
+# 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
+#           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
+APP_VERSION = "26.0.44"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -3478,6 +3480,13 @@ function clipEpoch(k) {
   const m = String(k || '').match(/^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})/);
   return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() : 0;
 }
+/* 封面 URL 统一出口: 必须带构建号。
+   旧实现是固定的 /thumb/...?t=N, 浏览器按 max-age 把这一张封面钉住很久,
+   服务端清空 thumbs 重新生成也不会被重新请求 —— 表现就是「封面清了还是那张旧画面」。
+   带上构建号后, 每次升级都是一个全新的 URL, 旧封面立即失效。 */
+function thumbURL(u, t) {
+  return u.replace('/media/', '/thumb/') + '?t=' + t + '&v=__APP_VER__';
+}
 /* 哨兵封面: 触发摄像头 + 触发那一帧; 找不到对应片段/摄像头返回 null 回落默认封面 */
 function sentryThumbSrc(ev, groups) {
   const md = ev.meta || {};
@@ -3491,7 +3500,7 @@ function sentryThumbSrc(ev, groups) {
     if (!s || tg < s || tg > s + 70e3) continue;  // 触发时刻落在这 1 分钟片段内
     const v = g.vids.find(x => x.cam === camKey);
     if (!v) return null;                          // 触发摄像头该分钟没录到, 回落
-    return v.url.replace('/media/', '/thumb/') + '?t=' + Math.max(0, Math.round((tg - s) / 1000));
+    return thumbURL(v.url, Math.max(0, Math.round((tg - s) / 1000)));
   }
   return null;
 }
@@ -3634,7 +3643,7 @@ function recordingCard(ev, cat) {
   if (vids.length) {
     /* 哨兵事件: 用触发摄像头在触发那一帧当封面; 其他/回落: 前摄像头第1秒 */
     const src = sentryThumbSrc(ev, groups) ||
-      (vids.find(v => v.cam === 'front') || vids[0]).url.replace('/media/', '/thumb/');
+      thumbURL((vids.find(v => v.cam === 'front') || vids[0]).url, 1);
     th = `<div class="thumb"><img loading="lazy" decoding="async" src="${src}" alt="" onerror="thumbErr(this)"><span class="cnum">${vids.length} ${t('路')}</span></div>`;
   } else {
     th = `<div class="thumb">${THUMB_PLACEHOLDER}</div>`;
