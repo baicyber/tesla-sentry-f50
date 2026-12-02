@@ -160,8 +160,40 @@ class TestStaleFrameMask(unittest.TestCase):
         mse_pos = block.find("if (v.dataset.mse) {")
         stale_pos = block.find("staleOn(v);")
         self.assertGreater(stale_pos, mse_pos)
-        self.assertIn("if (Math.abs(v.currentTime - target) > 0.05) staleOn(v, target)", self.text,
+        self.assertIn("maskedSeek(v, target, 0.05)", self.text,
                       "seek 到新位置也要盖遮罩")
+
+
+    def test_all_js_seeks_are_masked(self):
+        """播放中的 JS 主动 seek 是旧帧串台的主要来源, 必须全部门控。"""
+        i = self.text.find("function syncOverview(videos)")
+        j = self.text.find("function tryPlay(", i)
+        self.assertIn("maskedSeek(v, target, 0.12)", self.text[i:j],
+                      "全览同步的 seek 必须门控, 否则播放中周期性闪旧镜头")
+        i = self.text.find("const position = () =>")
+        j = self.text.find("v.addEventListener('loadedmetadata', position", i)
+        self.assertIn("maskedSeek(v, pos, 0.02)", self.text[i:j],
+                      "元数据到达后的定位 seek 也必须门控")
+        i = self.text.find("function tick()")
+        self.assertIn("maskedSeek(v, target, 0.12)", self.text[i:],
+                      "播放纠偏 seek 必须门控")
+        self.assertGreaterEqual(self.text.count("v.currentTime = "), 1)
+
+
+    def test_video_element_gated_until_new_frame(self):
+        """遮罩之外, video 元素本身也要在等待新帧时透明。"""
+        self.assertIn('video[data-frame-gate="0"] { opacity:0; }', self.text,
+                      "须有 CSS 门控, 遮罩被误撤时旧帧仍不可见")
+        i = self.text.find("function staleOn(v, target)")
+        j = self.text.find("function staleOffIfCurrent(v)")
+        block = self.text[i:j]
+        self.assertIn("v.dataset.frameGate = '0'", block)
+        self.assertIn("delete v.dataset.frameGate", block)
+        self.assertIn("v._staleSawSignal = false", block)
+        self.assertIn("v.addEventListener('loadeddata', sawSignal", block)
+        self.assertIn("v.addEventListener('seeked', sawSignal", block)
+        self.assertIn("v._staleSawSignal && age >= 1000", block,
+                      "无 rvfc 时不能只靠 readyState 撤罩")
 
 
 if __name__ == "__main__":

@@ -319,7 +319,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.33"
+APP_VERSION = "26.0.34"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -2099,6 +2099,9 @@ body.watching { overflow:hidden; }
    新帧解码后立即淡出, 既不黑屏闪烁也不暴露陈旧帧。z-index 低于 clabel/cload。 */
 .player .vcell .stale { position:absolute; inset:0; z-index:1; background:var(--stage); opacity:0; pointer-events:none; transition:opacity .12s linear; }
 .player .vcell .stale.on { opacity:1; }
+/* 门控: 遮罩只是盖住画面, 旧帧仍在 video 元素里。等待新帧期间把 video 本身设为
+   透明, 即使遮罩因任何事件被提前撤掉, 也不可能露出上一镜头的旧帧。 */
+.player .vcell > video[data-frame-gate="0"] { opacity:0; }
 .player .cambar { order:1; justify-content:flex-start; flex-wrap:nowrap; overflow-x:auto; padding:2px 0; }
 .player .cambar button { white-space:nowrap; border-radius:6px; padding:7px 13px; min-height:38px; }
 .player .cambar button.on { background:var(--text); color:var(--bg); border-color:var(--text); }
@@ -4404,11 +4407,18 @@ function staleOn(v, target) {
     v._staleCb = null;
   }
   m.classList.add('on');
+  // 门控与遮罩同步开启: 旧帧连 video 元素本身都不可见, 遮罩再被误撤也不会露旧镜头。
+  v.dataset.frameGate = '0';
+  v._staleSawSignal = false;
+  const sawSignal = () => { v._staleSawSignal = true; };
+  v.addEventListener('loadeddata', sawSignal, {once:true});
+  v.addEventListener('seeked', sawSignal, {once:true});
   const finish = () => {
     if (v._staleDone) return;
     v._staleDone = true; v._staleCb = null;
     if (v._staleTimer) { clearTimeout(v._staleTimer); v._staleTimer = null; }
     if (m.isConnected) m.classList.remove('on');
+    delete v.dataset.frameGate;
   };
   v._staleFinish = finish;
   const frameIsNew = meta => {
@@ -4438,11 +4448,15 @@ function staleOn(v, target) {
   const waitFrame = () => {
     if (v._staleDone) return;
     const age = performance.now() - v._staleStart;
+    const noRvfc = typeof v.requestVideoFrameCallback !== 'function';
     if (v.readyState >= 2 && v.videoWidth > 0 && age >= 400) {
       const frames = frameCount();
       const hasNew = frames == null || v._staleBaseFrames == null || frames > v._staleBaseFrames;
-      // 有 rvfc 但迟迟不回调: 等真实帧计数增长; 20 秒硬兜底避免永久黑屏。
-      if (typeof v.requestVideoFrameCallback !== 'function' || hasNew || age > 20000) { finish(); return; }
+      // 无 rvfc(iOS Safari 等): readyState 只说明"有当前帧数据", 不能证明新镜头
+      // 已呈现。必须等 loadeddata/seeked 真的到来 + 至少 1 秒, 才允许露出画面。
+      if (noRvfc) {
+        if ((v._staleSawSignal && age >= 1000) || age > 20000) { finish(); return; }
+      } else if (hasNew || age > 20000) { finish(); return; }
     }
     v._staleTimer = setTimeout(waitFrame, 300);
   };
@@ -4457,7 +4471,9 @@ function staleOffIfCurrent(v) {
   const m = cell && cell.querySelector('.stale');
   if (!m || !m.classList.contains('on')) return;
   // 无 rvfc 的浏览器也要等真正新呈现的帧, 不能让旧帧靠 readyState 误撤。
-  if (v._staleStart && performance.now() - v._staleStart < 400) return;
+  // loadeddata/seeked 都没来过就撤罩 = 直接把旧帧放出来, 必须等信号 + 1 秒。
+  if (!v._staleSawSignal) return;
+  if (v._staleStart && performance.now() - v._staleStart < 1000) return;
   if (v._staleBaseFrames != null) {
     try {
       const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
@@ -4466,8 +4482,22 @@ function staleOffIfCurrent(v) {
   }
   if (v.readyState >= 2 && !v.seeking && !v.dataset.positioning && !v.dataset.startBuffer &&
       v.videoWidth > 0 && (!v.dataset.mse || hasPreviewLead(v))) {
-    if (v._staleFinish) v._staleFinish(); else m.classList.remove('on');
+    if (v._staleFinish) v._staleFinish(); else { m.classList.remove('on'); delete v.dataset.frameGate; }
   }
+}
+
+// 所有 JS 主动 seek 都必须走这里。以前多摄像头同步/播放纠偏直接写 currentTime,
+// 解码器在下一帧到来前继续显示旧镜头 -> 播放中周期性闪出上一事件画面。
+function maskedSeek(v, target, gateThreshold = 0.02) {
+  if (!v || !isFinite(target)) return;
+  const t = Math.max(0, Math.min(target, v.duration || target));
+  const delta = Math.abs(v.currentTime - t);
+  if (delta <= 0.02) return;
+  // 微调(< gateThreshold)不反复重置遮罩, 否则会一直黑屏; 明显跳转必须门控。
+  if (delta >= gateThreshold && v._staleDone !== false) staleOn(v, t);
+  else if (v._staleDone === false) v._staleTarget = t;
+  v.dataset.seekTarget = String(t);
+  v.currentTime = t;
 }
 
 async function prepareNext() {
@@ -4605,8 +4635,7 @@ function syncOverview(videos) {
     const target = bufferedPosition(v, overviewPosition);
     if (v.readyState >= 1 && !v.dataset.positioning && !v.seeking &&
         (Math.abs(v.currentTime - target) > .04 || v.currentTime < target && target !== overviewPosition)) {
-      v.dataset.seekTarget = String(target);
-      v.currentTime = target;
+      maskedSeek(v, target, 0.12);
     }
   }
   if (playing.some(v => v.seeking || v.dataset.positioning ||
@@ -4711,7 +4740,7 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
       // A pending camera may have been scrubbed backwards since it was mounted,
       // or a late live camera may arrive while healthy peers have advanced past the last tick.
       const pos = Math.min(playbackOffset(), Math.max(0, length - 0.001));
-      if (Math.abs(v.currentTime - pos) > 0.025) v.currentTime = pos;
+      maskedSeek(v, pos, 0.02);
       // 挂载时片长未知, 目标可能大于实际时长; 元数据到达后钳制, 否则 rvfc
       // 永远等不到接近目标的帧, 遮罩只能靠兜底撤掉而露出旧帧。
       if (v._staleDone === false && Number.isFinite(length) && typeof v._staleTarget === 'number') {
@@ -5865,9 +5894,7 @@ function seekWall(target, direction = 1) {
       } else delete v.dataset.startBuffer;
       const target = bufferedPosition(v, Math.min(offset, v.duration));
       // 任何 seek 都可能让解码器继续显示旧帧; 普通 mp4 也一样要盖遮罩。
-      if (Math.abs(v.currentTime - target) > 0.05) staleOn(v, target);
-      v.dataset.seekTarget = String(target);
-      v.currentTime = target;
+      maskedSeek(v, target, 0.05);
       status.hidden = !v.dataset.startBuffer;
       if (wantedPlay) tryPlay(v);
     });
@@ -5916,8 +5943,7 @@ function tick() {
       if (Math.abs(diff) > 0.45) {
         const target = Math.min(clipOffset, v.duration || clipOffset);
         if (v.dataset.mse ? hasPreviewLead(v, target) : (!v.dataset.parts || hasBufferedTime(v, target))) {
-          v.currentTime = target;
-          v.dataset.seekTarget = String(target);
+          maskedSeek(v, target, 0.12);
         }
       }
       v.playbackRate = baseRate * (Math.abs(diff) > 0.06 && Math.abs(diff) <= 0.45 ? Math.max(0.85, Math.min(1.15, 1 - diff * 0.45)) : 1);
