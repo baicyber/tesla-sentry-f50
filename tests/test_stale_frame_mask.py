@@ -109,5 +109,32 @@ class TestStaleFrameMask(unittest.TestCase):
         self.assertIn("'seeked'", block)
 
 
+    def test_stale_on_requires_fresh_presented_frame(self):
+        """旧帧 mediaTime 可能已大于目标, 只判到达目标会误放行。"""
+        i = self.text.find("function staleOn(v, target)")
+        j = self.text.find("function staleOffIfCurrent(v)")
+        block = self.text[i:j]
+        self.assertIn("v._staleBaseFrames", block, "须记录挂载时已呈现帧数")
+        self.assertIn("frameIsNew(meta)", block, "撤罩须要求本视频元素真正新呈现一帧")
+        self.assertIn("meta.presentedFrames", block, "须用 rvfc 的 presentedFrames 判定新帧")
+        self.assertIn("mt <= v._staleTarget + 2.0", block,
+                      "须限制呈现帧时间上界, 否则旧帧 mediaTime 偏大时会被当新帧")
+        self.assertIn("age > 20000", block, "无回调时须有硬兜底, 避免永久遮罩")
+
+    def test_stale_target_clamped_to_duration(self):
+        """片长未知时目标可能越界, 元数据到达后须钳制。"""
+        self.assertIn("v._staleTarget = Math.min(v._staleTarget, Math.max(0, length - 0.2))",
+                      self.text, "目标时间须在 loadedmetadata 后按真实片长钳制")
+
+    def test_non_rvfc_fallback_waits_for_new_frame(self):
+        """无 rvfc 的浏览器兜底也不能靠 readyState 提前露旧帧。"""
+        i = self.text.find("function staleOffIfCurrent(v)")
+        j = self.text.find("function ", i + 10)
+        block = self.text[i:j]
+        self.assertIn("v._staleStart", block)
+        self.assertIn("v._staleBaseFrames", block)
+        self.assertIn("q.totalVideoFrames <= v._staleBaseFrames", block)
+
+
 if __name__ == "__main__":
     unittest.main()

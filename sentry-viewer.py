@@ -319,7 +319,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.30"
+APP_VERSION = "26.0.31"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4387,6 +4387,17 @@ function staleOn(v, target) {
   // 新一轮等待: 作废上一轮的回调/计时器, 避免它提前撤掉本轮遮罩。
   if (v._staleDone != null) v._staleDone = false;
   v._staleTarget = typeof target === 'number' ? target : (Number(v.dataset.seekTarget) || v.currentTime || 0);
+  v._staleStart = performance.now();
+  // 记录挂载时刻已呈现的帧数: 旧帧的 mediaTime 可能已经 >= 目标(比如 seek 到 0
+  // 而旧帧停在后面), 只看 mediaTime 会把旧帧当新帧放行。必须等本视频元素真正
+  // 新呈现一帧, 且该帧时间落在目标附近。
+  const frameCount = () => {
+    try {
+      const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
+      return q && typeof q.totalVideoFrames === 'number' ? q.totalVideoFrames : null;
+    } catch (e) { return null; }
+  };
+  v._staleBaseFrames = frameCount();
   if (v._staleTimer) { clearTimeout(v._staleTimer); v._staleTimer = null; }
   if (v._staleCb != null && typeof v.cancelVideoFrameCallback === 'function') {
     try { v.cancelVideoFrameCallback(v._staleCb); } catch (e) {}
@@ -4400,12 +4411,22 @@ function staleOn(v, target) {
     if (m.isConnected) m.classList.remove('on');
   };
   v._staleFinish = finish;
+  const frameIsNew = meta => {
+    const pf = meta && typeof meta.presentedFrames === 'number' ? meta.presentedFrames : frameCount();
+    return pf == null || v._staleBaseFrames == null ? true : pf > v._staleBaseFrames;
+  };
+  const timeIsTarget = meta => {
+    const mt = meta && meta.mediaTime;
+    // 目标时间可能因片长未知而大于实际时长(loadedmetadata 时会钳制), 留一段容差。
+    // 关键: 旧帧的 mediaTime 可能本来就 >= 目标(seek 到 0 而旧帧停在 5s), 只判
+    // "到达目标"会把旧帧放行, 必须同时限制上界。
+    return typeof mt === 'number' && isFinite(mt) &&
+           mt >= v._staleTarget - 0.4 && mt <= v._staleTarget + 2.0;
+  };
   if (typeof v.requestVideoFrameCallback === 'function') {
     const step = (now, meta) => {
       if (v._staleDone) return;
-      const mt = meta && meta.mediaTime;
-      // 只有呈现帧确实来到目标位置才算新帧; 否则继续等下一帧。
-      if (typeof mt === 'number' && isFinite(mt) && mt >= v._staleTarget - 0.4) { finish(); return; }
+      if (frameIsNew(meta) && timeIsTarget(meta)) { finish(); return; }
       try { v._staleCb = v.requestVideoFrameCallback(step); } catch (e) { finish(); }
     };
     try { v._staleCb = v.requestVideoFrameCallback(step); } catch (e) {}
@@ -4416,8 +4437,14 @@ function staleOn(v, target) {
   v.addEventListener('error', finish, {once:true});
   const waitFrame = () => {
     if (v._staleDone) return;
-    if (v.readyState >= 2 && v.videoWidth > 0) finish();
-    else v._staleTimer = setTimeout(waitFrame, 2000);
+    const age = performance.now() - v._staleStart;
+    if (v.readyState >= 2 && v.videoWidth > 0 && age >= 400) {
+      const frames = frameCount();
+      const hasNew = frames == null || v._staleBaseFrames == null || frames > v._staleBaseFrames;
+      // 有 rvfc 但迟迟不回调: 等真实帧计数增长; 20 秒硬兜底避免永久黑屏。
+      if (typeof v.requestVideoFrameCallback !== 'function' || hasNew || age > 20000) { finish(); return; }
+    }
+    v._staleTimer = setTimeout(waitFrame, 300);
   };
   v._staleTimer = setTimeout(waitFrame, 6000);
 }
@@ -4429,6 +4456,14 @@ function staleOffIfCurrent(v) {
   const cell = v.parentElement;
   const m = cell && cell.querySelector('.stale');
   if (!m || !m.classList.contains('on')) return;
+  // 无 rvfc 的浏览器也要等真正新呈现的帧, 不能让旧帧靠 readyState 误撤。
+  if (v._staleStart && performance.now() - v._staleStart < 400) return;
+  if (v._staleBaseFrames != null) {
+    try {
+      const q = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality();
+      if (q && typeof q.totalVideoFrames === 'number' && q.totalVideoFrames <= v._staleBaseFrames) return;
+    } catch (e) {}
+  }
   if (v.readyState >= 2 && !v.seeking && !v.dataset.positioning && !v.dataset.startBuffer &&
       v.videoWidth > 0 && (!v.dataset.mse || hasPreviewLead(v))) {
     if (v._staleFinish) v._staleFinish(); else m.classList.remove('on');
@@ -4677,6 +4712,11 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
       // or a late live camera may arrive while healthy peers have advanced past the last tick.
       const pos = Math.min(playbackOffset(), Math.max(0, length - 0.001));
       if (Math.abs(v.currentTime - pos) > 0.025) v.currentTime = pos;
+      // 挂载时片长未知, 目标可能大于实际时长; 元数据到达后钳制, 否则 rvfc
+      // 永远等不到接近目标的帧, 遮罩只能靠兜底撤掉而露出旧帧。
+      if (v._staleDone === false && Number.isFinite(length) && typeof v._staleTarget === 'number') {
+        v._staleTarget = Math.min(v._staleTarget, Math.max(0, length - 0.2));
+      }
     }
     delete v.dataset.positioning;
     v.playbackRate = baseRate;
