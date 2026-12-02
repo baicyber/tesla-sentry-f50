@@ -4,6 +4,7 @@ from http.client import HTTPConnection
 import importlib.util
 import io
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -150,6 +151,43 @@ class ExportRegressionTest(unittest.TestCase):
         outcomes = [first_result, second_result]
         self.assertEqual(sum(job_id is not None for job_id, _ in outcomes), 1, outcomes)
         self.assertEqual(sum(job.get("state") == "running" for job in viewer.STITCH_JOBS.values()), 1)
+
+
+class ExportPanelOverlayTest(unittest.TestCase):
+    """手机端导出面板不能被 sticky 顶栏挡住标题/关闭按钮/摄像头选项。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (Path(__file__).resolve().parents[1] / "sentry-viewer.py").read_text(encoding="utf-8")
+
+    def expp_rule(self):
+        i = self.text.find(".expp { display:none;")
+        self.assertGreaterEqual(i, 0, "找不到导出面板基础样式")
+        j = self.text.find("}", i)
+        self.assertGreater(j, i)
+        return self.text[i:j + 1]
+
+    def test_expp_above_sticky_header(self):
+        expp = self.expp_rule()
+        m = re.search(r"z-index:(\d+)", expp)
+        self.assertIsNotNone(m, "导出面板需要显式 z-index")
+        header = self.text.find(".app-header { height:var(--app-header)")
+        hm = re.search(r"z-index:(\d+)", self.text[header:header + 400])
+        self.assertIsNotNone(hm, "找不到顶栏 z-index")
+        self.assertGreater(int(m.group(1)), int(hm.group(1)),
+                           "导出面板层级必须高于 sticky 顶栏(220), 否则顶部被挡且关不掉")
+
+    def test_expp_is_scrollable_on_mobile(self):
+        mobile = self.text.find("@media (max-width:640px){ .expp")
+        self.assertGreaterEqual(mobile, 0, "找不到手机端导出面板规则")
+        rule = self.text[mobile:self.text.find("}", mobile) + 1]
+        self.assertIn("overflow-y:auto", rule)
+        self.assertIn("max-height:calc(100dvh - var(--overlay-top) - 90px)", rule,
+                      "手机端必须按可视高度限高, 否则面板顶部会伸出屏幕")
+
+    def test_expp_title_stays_visible(self):
+        self.assertIn("position:sticky", self.text[self.text.find(".expp .expt"):][:200])
+        self.assertIn('onclick="closeExport()"', self.text, "导出面板必须保留可点的关闭按钮")
 
 
 if __name__ == "__main__":

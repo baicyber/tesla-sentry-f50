@@ -319,7 +319,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.29"
+APP_VERSION = "26.0.30"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -1881,10 +1881,11 @@ select.ninput { cursor:pointer; }
 #wraps-grid img { width:100px; height:68px; object-fit:contain; background:var(--panel2); border:1px solid var(--line); border-radius:8px; cursor:pointer; }
 #wraps-grid .wrap-name { color:var(--text); font-size:12px; margin:4px 0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:var(--accent-text); color:var(--panel); padding:9px 20px; border-radius:20px; font-size:13px; z-index:300; display:none; }
-.expp { display:none; position:fixed; right:14px; bottom:70px; width:min(320px,92vw); background:var(--panel); border:1px solid var(--line2); border-radius:14px; padding:14px; z-index:150; box-shadow:0 10px 30px #00000060; }
+.expp { display:none; position:fixed; right:14px; bottom:70px; width:min(320px,92vw); max-height:calc(100vh - 96px); max-height:calc(100dvh - 96px); background:var(--panel); border:1px solid var(--line2); border-radius:14px; padding:14px; z-index:250; box-shadow:0 10px 30px #00000060; }
 .expp.open { display:block; }
-.expp .expt { font-size:13.5px; font-weight:600; margin-bottom:10px; display:flex; align-items:center; }
-.expp .expt .x { margin-left:auto; background:none; border:none; color:var(--muted); font-size:17px; cursor:pointer; }
+/* 标题和关闭按钮吸顶: 即使面板内容超高需要滚动, 也能随时关掉/选择 */
+.expp .expt { position:sticky; top:-14px; z-index:1; background:var(--panel); font-size:13.5px; font-weight:600; margin:-14px -14px 10px; padding:14px 14px 8px; display:flex; align-items:center; }
+.expp .expt .x { margin-left:auto; background:none; border:none; color:var(--muted); font-size:17px; cursor:pointer; padding:4px 8px; min-width:32px; min-height:32px; line-height:1; }
 .expitem { display:flex; align-items:center; gap:8px; padding:7px 4px; font-size:13px; color:var(--text); cursor:pointer; }
 .expitem input { accent-color:var(--accent); width:16px; height:16px; }
 .expp .export-note { display:block; color:var(--muted); font-size:12px; margin-top:2px; }
@@ -1935,7 +1936,7 @@ body.livemode #grid, body.livemode #empty { display:none !important; }
 .lvbtn.on { background:var(--accent-text); color:var(--panel); border-color:var(--accent-text); }
 .lvrow select { padding:9px 10px; border-radius:9px; border:1px solid var(--line2); background:var(--panel2); color:var(--text); font-size:13px; }
 .lvbody > .hint { margin-top:2px; margin-bottom:0; }
-@media (max-width:640px){ .expp { left:50%; right:auto; transform:translateX(-50%); bottom:78px; } }
+@media (max-width:640px){ .expp { left:50%; right:auto; transform:translateX(-50%); bottom:78px; max-height:calc(100vh - var(--overlay-top) - 90px); max-height:calc(100dvh - var(--overlay-top) - 90px); overflow-y:auto; overscroll-behavior:contain; -webkit-overflow-scrolling:touch; } }
 /* ===== 可选界面风格: 默认 / Apple / Claude / 像素 =====
    只覆盖颜色、圆角、阴影与少量排版, 不改布局与 DOM, 与深/浅色主题正交。
    放在基础样式之后, 保证同名选择器 (如 .tab.active) 能盖过默认规则。 */
