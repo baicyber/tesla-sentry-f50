@@ -319,7 +319,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.35"
+APP_VERSION = "26.0.36"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -3804,11 +3804,78 @@ function bufferedPosition(video, time) {
 }
 
 function releaseVideo(v) {
+  // 先掐断分片流: 只解绑 src 不停止 append, 旧流还会往这个元素的 SourceBuffer 里写,
+  // 播放时两套画面就会交替冒出来。
+  if (typeof v._mseStop === 'function') { try { v._mseStop(); } catch (e) {} }
+  v._mseStop = null; v._mseToken = null; v._mseOwner = null;
   if (v._streamAbort) { v._streamAbort.abort(); v._streamAbort = null; }
   v._onStreamFail = null;
   v.pause();
   v.removeAttribute('src');
   v.load();
+}
+
+// 播放器里只允许"一条录像在画"。真机录屏里同一个播放器会按两秒节奏在两条完全
+// 不同的录像之间来回切(夜间车库 / 白天街道), 遮罩和 seek 门控都拦不住——那不是
+// 一帧旧画面, 而是另一个元素/另一条流在画。这里把所有能出现"两条录像"的口子焊死,
+// 并每秒钟自检一次, 发现就按当前进度重建那一格。
+function purgeStrayVideos(cells) {
+  const keep = new Set();
+  cells.forEach(cell => cell.querySelectorAll('video').forEach(v => keep.add(v)));
+  document.querySelectorAll('#player video').forEach(v => {
+    if (keep.has(v)) return;
+    v.onerror = v.onended = null;
+    releaseVideo(v);
+    v.remove();
+  });
+}
+
+let pictureCheckAt = 0, pictureRepairAt = 0, pictureRepairs = 0;
+
+function enforceSinglePicture() {
+  if (!curClips.length || !byId('player').classList.contains('open')) return;
+  const now = performance.now();
+  if (now - pictureCheckAt < 1000) return;
+  pictureCheckAt = now;
+  const group = currentClip();
+  if (!group) return;
+  const grid = byId('vgrid');
+  const channels = camSel === 'all' ? allCameras : [camSel];
+  const want = new Map(channels.map(cam => [cam, (group.vids.find(f => f.cam === cam) || {}).url]));
+  let broken = false;
+  for (const cell of [...grid.children]) {
+    const cam = cell.dataset.cam;
+    const vids = [...cell.querySelectorAll('video')];
+    // 一个格子只能有一个 video: 多出来的就是叠着播的旧录像。
+    if (vids.length > 1) {
+      vids.slice(1).forEach(v => { v.onerror = v.onended = null; releaseVideo(v); v.remove(); });
+      broken = true;
+    }
+    if (!want.has(cam)) { cell.remove(); broken = true; continue; }
+    const v = cell.querySelector('video');
+    if (!v) continue;                     // "此时段无画面" 占位格, 正常
+    const url = want.get(cam);
+    // 元素绑定的源必须就是当前片段这一路, 否则说明时间轴/挂载换错了片段。
+    if (url && v.dataset.fileUrl && v.dataset.fileUrl !== url) { broken = true; continue; }
+    const rect = v.getBoundingClientRect();
+    if (rect.width < 8 || rect.height < 8) continue;
+    const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (!top) continue;
+    // 画面正中最上层如果有另一个 video, 或属于别的格子, 就是有东西盖在上面画。
+    if (top.tagName === 'VIDEO') { if (top !== v) broken = true; }
+    else {
+      const holder = top.closest('.vcell');
+      if (holder && holder !== cell) broken = true;
+    }
+  }
+  if (!broken) { pictureRepairs = 0; return; }
+  // 反复出现时放慢重建, 避免陷入 1.5s 一次的抖动。
+  if (now - pictureRepairAt < (pictureRepairs >= 3 ? 8000 : 1500)) return;
+  pictureRepairAt = now;
+  pictureRepairs++;
+  purgeStrayVideos([...grid.children]);
+  // 反复出现说明不是偶发脏元素, 这一格彻底重挂(不复用), 重新拉流。
+  showClip(curClipIx, playbackOffset(), false, false, pictureRepairs < 3);
 }
 
 function dropPrefetch() {
@@ -4148,6 +4215,11 @@ function previewStream(video, file, seconds, quality, signal, failed) {
   // 进了已换主的 video 的 SourceBuffer。这里把归属钉死, 换主后旧分片一律丢弃。
   const ownerUrl = file.url;
   video._mseOwner = ownerUrl;
+  // 同一个 video 元素上同时只允许一条分片流写入。两条流各自 append 时, 它们的
+  // timestampOffset 完全重叠(index*秒), 画面就会按分片在两个录像之间来回跳。
+  const token = {};
+  if (typeof video._mseStop === 'function') { try { video._mseStop(); } catch (e) {} }
+  video._mseToken = token;
   const params = new URLSearchParams({file:file.url, q:quality, watch:watchId});
   const mime = previewMime(quality);
   if (!supportsPreviewMse(quality)) {
@@ -4178,7 +4250,9 @@ function previewStream(video, file, seconds, quality, signal, failed) {
     clearInterval(timer);
     if (fetching) fetching.abort();
     URL.revokeObjectURL(url);
+    if (video._mseToken === token) { video._mseToken = null; video._mseStop = null; }
   };
+  video._mseStop = stop;
   signal.addEventListener('abort', stop, {once:true});
   async function fill() {
     if (stopped || !buffer || performance.now() < retryAt) return;
@@ -4299,9 +4373,11 @@ function previewStream(video, file, seconds, quality, signal, failed) {
       const data = await response.arrayBuffer();
       readingPart = false;
       if (request.signal.aborted || signal.aborted) return;
-      // 关键: 下载期间 video 可能已被 showClip 换到另一个源文件; 这个分片属于旧文件,
-      // 绝不能 append, 否则两种录像的画面会在这个 buffer 里 2 秒交替闪现。
-      if (video._mseOwner !== ownerUrl || video.dataset.fileUrl !== ownerUrl) return;
+      // 关键: 下载期间 video 可能已被 showClip 换到另一个源文件, 或者已经起了新的
+      // 分片流; 这个分片属于旧文件, 绝不能 append, 否则两种录像的画面会在这个
+      // buffer 里 2 秒交替闪现。
+      if (video._mseToken !== token || video._mseOwner !== ownerUrl ||
+          video.dataset.fileUrl !== ownerUrl) return;
       buffer.timestampOffset = index * seconds;
       try {
         buffer.appendBuffer(data);
@@ -4721,6 +4797,14 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
     v.dataset.positioning = '1';
   }
   cell.prepend(v);
+  // 一个格子只允许一个 video: 复用/预取的元素若和残留元素叠在一起, 就会两路同时
+  // 在画, 看起来就是画面在两段录像之间来回切。
+  [...cell.querySelectorAll('video')].forEach(other => {
+    if (other === v) return;
+    other.onerror = other.onended = null;
+    releaseVideo(other);
+    other.remove();
+  });
   // 新挂载的视频在真实首帧解码呈现前, 浏览器(iOS 尤其)会继续显示上一次的旧帧。
   // 先看截图证据: 三个不同事件/不同镜头显示逐像素相同的同一帧。这里首帧未到就
   // 盖住, 由 requestVideoFrameCallback 确认是新帧后才撤, 杜绝旧帧串台。
@@ -4914,6 +4998,9 @@ function showClip(ix, offset, continuous = false, seekStartup = false, reuseExis
   grid.replaceChildren(...cells);
   grid.classList.remove('loading');
   grid.classList.toggle('one', cells.length === 1);
+  // 兜底: 播放器里除了这批格子之外不允许留下任何 video 元素。
+  purgeStrayVideos(cells);
+  pictureCheckAt = 0; pictureRepairs = 0;
   layoutPlayer();
   cameraBar();
   renderInfo();
@@ -5489,7 +5576,9 @@ async function liveTick(force = true) {
       const visibleFiles = clip => clip.vids.filter(v => camSel === 'all' || v.cam === camSel).map(v => v.url).join();
       if ((camSel === 'all' && addedCamera !== allCameras.join(',')) || visibleFiles(current) !== visibleFiles(currentClip())) {
         dropPrefetch();
-        if (!addLiveCameras(current)) showClip(curClipIx, playbackOffset());
+        // 仍然对得上同一路文件的 video 直接复用: 每次轮询都重挂会重新起流, 新旧
+        // 两条流叠在一起, 画面就在两份录像之间来回闪。
+        if (!addLiveCameras(current)) showClip(curClipIx, playbackOffset(), false, false, true);
       }
     }
     loadGapEvidence();
@@ -5922,6 +6011,8 @@ function advanceClip() {
 }
 
 function tick() {
+  // 每秒自检: 播放器里只能有一条录像在画, 发现叠加/换错片段就地重建那一格。
+  enforceSinglePicture();
   if (!curClips.length || atEnd) return;
   const now = performance.now(), elapsed = (now - lastTick) / 1000;
   lastTick = now;
@@ -6044,8 +6135,9 @@ function closePlayer() {
   if (document.fullscreenElement === document.documentElement) document.exitFullscreen().catch(() => {});
   closePlayback(); liveMode = false;
   // 关闭播放器时彻底释放解码器, 否则下次打开别的事件, iOS 会在新 src 首帧
-  // 解码出来前继续显示上一次的旧帧(跨事件串台的根源之一)。
-  activeVideos().forEach(v => { try { releaseVideo(v); } catch (e) {} });
+  // 解码出来前继续显示上一次的旧帧(跨事件串台的根源之一)。整棵 player 都要清,
+  // 不只是 vgrid 里的: 任何脱离格子的 video 都会继续解码并可能盖在画面上。
+  document.querySelectorAll('#player video').forEach(v => { try { releaseVideo(v); } catch (e) {} });
   byId('vgrid').replaceChildren();
   byId('player').classList.remove('open', 'expanded', 'library-open');
   byId('livep').hidden = true;

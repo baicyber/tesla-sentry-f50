@@ -85,7 +85,9 @@ class TestStaleFrameMask(unittest.TestCase):
         i = self.text.find("function closePlayer()")
         j = self.text.find("function ", i + 10)
         block = self.text[i:j]
-        self.assertIn("activeVideos().forEach", block, "closePlayer 须遍历释放 video")
+        # 26.0.36 起范围扩大到整棵 player: 脱离格子的 video 也会继续解码并盖画面。
+        covered = "activeVideos().forEach" in block or "querySelectorAll('#player video')" in block
+        self.assertTrue(covered, "closePlayer 须遍历释放 player 内的 video")
         self.assertIn("releaseVideo(v)", block, "closePlayer 须 releaseVideo")
 
     def test_mse_waiting_covers_stale(self):
@@ -206,6 +208,45 @@ class TestStaleFrameMask(unittest.TestCase):
         self.assertIn("v.addEventListener('seeked', sawSignal", block)
         self.assertIn("v._staleSawSignal && age >= 1000", block,
                       "无 rvfc 时不能只靠 readyState 撤罩")
+
+
+    def test_single_picture_invariants(self):
+        """同一个播放器里绝不能有两条录像在画: 真机录屏里会出现两套画面按两秒交替。"""
+        # 1) 每格只允许一个 video
+        i = self.text.find("cell.prepend(v);")
+        j = self.text.find("// 新挂载的视频在真实首帧解码呈现前", i)
+        self.assertIn("querySelectorAll('video')", self.text[i:j],
+                      "挂载时必须清掉同格里多出来的 video")
+        # 2) 每格只允许一条分片流写入
+        i = self.text.find("function previewStream(video, file, seconds, quality, signal, failed)")
+        j = self.text.find("const params = new URLSearchParams", i)
+        block = self.text[i:j]
+        self.assertIn("video._mseToken = token", block, "分片流必须有唯一写入令牌")
+        self.assertIn("video._mseStop()", block, "新流启动前必须停掉同一个元素上的旧流")
+        self.assertIn("signal.addEventListener('abort', stop", self.text[i:],
+                      "abort 必须停流")
+        self.assertIn("video._mseToken !== token", self.text[i:],
+                      "append 前必须校验写入令牌")
+        # 3) 释放视频必须停掉分片流
+        i = self.text.find("function releaseVideo(v)")
+        j = self.text.find("function purgeStrayVideos", i)
+        self.assertIn("v._mseStop()", self.text[i:j], "releaseVideo 必须停流")
+        # 4) 自检 + 自愈
+        self.assertIn("function enforceSinglePicture()", self.text)
+        i = self.text.find("function tick()")
+        j = self.text.find("const now = performance.now(), elapsed", i)
+        self.assertIn("enforceSinglePicture()", self.text[i:j],
+                      "tick 必须每秒自检, 否则叠加画面不会被发现")
+        i = self.text.find("grid.replaceChildren(...cells);")
+        self.assertIn("purgeStrayVideos(cells)", self.text[i:i + 400],
+                      "重建后必须清掉播放器里多余的 video")
+        # 5) 关闭播放器要清整棵 player, 不只 vgrid
+        i = self.text.find("function closePlayer()")
+        self.assertIn("querySelectorAll('#player video')", self.text[i:i + 2000],
+                      "关闭播放器必须释放所有 video 元素")
+        # 6) 轮询重建要复用同一路文件的 video, 不能每次重新拉流
+        self.assertIn("showClip(curClipIx, playbackOffset(), false, false, true)", self.text,
+                      "实时预览轮询重建必须复用仍然匹配的 video")
 
 
 if __name__ == "__main__":
