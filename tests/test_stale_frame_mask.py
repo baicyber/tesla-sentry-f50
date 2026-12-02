@@ -248,6 +248,73 @@ class TestStaleFrameMask(unittest.TestCase):
         self.assertIn("showClip(curClipIx, playbackOffset(), false, false, true)", self.text,
                       "实时预览轮询重建必须复用仍然匹配的 video")
 
+    def test_part_source_tag_blocks_cross_camera_bleed(self):
+        """26.0.37: 分片必须带源文件标识, 前端写入前校验归属。
+
+        真机铁证: 全览模式 12/02 12:44:57 事件, 左B柱 与 右B柱 两格画面逐像素
+        近似(差 7.33), 而源文件该两路差异 37.38(白车 vs 橙车)。服务端四路缓存
+        key 各不相同(c65d/20e8/a24c/b913), 数据分组也正确 -> 只能是某一格
+        append 了别路的分片。故服务端下发 X-Preview-Src, 前端不一致即丢弃。
+        """
+        # 服务端下发标识
+        self.assertIn('("X-Preview-Src", os.path.basename(fp))', self.text,
+                      "分片响应必须带 X-Preview-Src")
+        # _send 支持自定义头
+        i = self.text.find("def _send(self, code, body")
+        j = self.text.find("def _json", i)
+        block = self.text[i:j]
+        self.assertIn("extra=None", block, "_send 必须支持额外响应头")
+        self.assertIn("self.send_header(key, val)", block, "_send 必须真正写出额外头")
+        # 前端校验
+        self.assertIn("response.headers.get('X-Preview-Src')", self.text,
+                      "前端必须读取分片来源标记")
+        self.assertIn("srcTag !== wantSrc", self.text,
+                      "来源不一致必须拒收")
+        # 拒收后不许污染, 且要重挂这一路
+        i = self.text.find("srcTag !== wantSrc")
+        j = self.text.find("const data = await response.arrayBuffer()", i)
+        block = self.text[i:j]
+        self.assertNotIn("appendBuffer", block, "来源不一致时绝不能 append")
+        self.assertIn("retryCamera(myCam)", block, "连续错配要重挂该路")
+
+    def test_append_checks_camera_owner(self):
+        """append 前必须同时校验 cam, 元素被换给别的摄像头后旧流写不进来。"""
+        self.assertIn("const myCam = video.dataset.cam", self.text,
+                      "分片流要记住自己服务的摄像头")
+        i = self.text.find("if (video._mseToken !== token")
+        block = self.text[i:i + 400]
+        self.assertIn("video.dataset.cam !== myCam", block,
+                      "append 前必须校验摄像头未变")
+
+    def test_one_cell_per_camera(self):
+        """同一摄像头只允许一个格子: 多余格子会把 2x2 撑成 2x3。"""
+        # 自检去重
+        i = self.text.find("function enforceSinglePicture()")
+        j = self.text.find("function ", i + 10)
+        block = self.text[i:j]
+        self.assertIn("seen.has(cam)", block, "自检必须识别重复摄像头格子")
+        self.assertIn("seen.add(cam)", block, "自检必须记录已见摄像头")
+        self.assertIn("seen.size !== want.size", block, "缺格也要触发重建")
+        # 实时预览增量挂载去重
+        i = self.text.find("function addLiveCameras(previous)")
+        j = self.text.find("async function liveTick", i)
+        block = self.text[i:j]
+        self.assertIn("cells.has(cam)", block, "增量挂载必须去掉重复摄像头格子")
+
+    def test_async_mount_guards_generation_and_cam(self):
+        """等待元数据期间这一格被接管后, 旧流程不许再写 src。"""
+        i = self.text.find("const url = await readySource(file, curQ, signal, openParts)")
+        block = self.text[i:i + 400]
+        self.assertIn("generation !== renderId", block,
+                      "异步挂载必须校验代次, 否则旧流程会把流挂到新格子上")
+        self.assertIn("v.dataset.cam !== cam", block, "异步挂载必须校验摄像头未变")
+
+    def test_part_response_not_browser_cached(self):
+        """分片响应禁止浏览器缓存, 避免换了源仍拿到旧分片。"""
+        i = self.text.find('self._send(200, data, "video/mp2t"')
+        block = self.text[i:i + 400]
+        self.assertIn('cache="no-store"', block, "分片不得被浏览器缓存")
+
 
 if __name__ == "__main__":
     unittest.main()

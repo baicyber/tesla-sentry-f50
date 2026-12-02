@@ -319,7 +319,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 # 升级方式: 从 GitHub 仓库拉 version.json (清单) 比对版本号, 再下 sentry-viewer.py 覆盖本机文件并重启。
 # 国内直连 raw.githubusercontent 与 fastly/testingcf.jsdelivr 会被 RST 或 TLS 干扰 (实测 1 秒内断开),
 # 下面这几个是逐个实测能通的 (数字为实测耗时); 全部并发竞速, 任一可用即可, 抖动时互相补位。
-APP_VERSION = "26.0.36"
+APP_VERSION = "26.0.37"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -3843,6 +3843,7 @@ function enforceSinglePicture() {
   const channels = camSel === 'all' ? allCameras : [camSel];
   const want = new Map(channels.map(cam => [cam, (group.vids.find(f => f.cam === cam) || {}).url]));
   let broken = false;
+  const seen = new Set();
   for (const cell of [...grid.children]) {
     const cam = cell.dataset.cam;
     const vids = [...cell.querySelectorAll('video')];
@@ -3851,7 +3852,10 @@ function enforceSinglePicture() {
       vids.slice(1).forEach(v => { v.onerror = v.onended = null; releaseVideo(v); v.remove(); });
       broken = true;
     }
-    if (!want.has(cam)) { cell.remove(); broken = true; continue; }
+    // 同一摄像头只能有一个格子。重复格子会让 children.length 变成 5/6,
+    // layoutPlayer 按它算行列, 2x2 就被撑成 2x3, 四路画面挤小重排 = 画面错乱。
+    if (!want.has(cam) || seen.has(cam)) { cell.remove(); broken = true; continue; }
+    seen.add(cam);
     const v = cell.querySelector('video');
     if (!v) continue;                     // "此时段无画面" 占位格, 正常
     const url = want.get(cam);
@@ -3868,6 +3872,8 @@ function enforceSinglePicture() {
       if (holder && holder !== cell) broken = true;
     }
   }
+  // 少格子(某一路的异常见)也要按当前进度重挂补齐。
+  if (seen.size !== want.size) broken = true;
   if (!broken) { pictureRepairs = 0; return; }
   // 反复出现时放慢重建, 避免陷入 1.5s 一次的抖动。
   if (now - pictureRepairAt < (pictureRepairs >= 3 ? 8000 : 1500)) return;
@@ -4215,6 +4221,9 @@ function previewStream(video, file, seconds, quality, signal, failed) {
   // 进了已换主的 video 的 SourceBuffer。这里把归属钉死, 换主后旧分片一律丢弃。
   const ownerUrl = file.url;
   video._mseOwner = ownerUrl;
+  // 这条流服务的是哪个格子的哪一路。append 时同时校验 cam, 防止元素被换给别的
+  // 摄像头后旧流继续往里写 (左右B柱 曾出现显示同一画面)。
+  const myCam = video.dataset.cam || '';
   // 同一个 video 元素上同时只允许一条分片流写入。两条流各自 append 时, 它们的
   // timestampOffset 完全重叠(index*秒), 画面就会按分片在两个录像之间来回跳。
   const token = {};
@@ -4370,14 +4379,31 @@ function previewStream(video, file, seconds, quality, signal, failed) {
         return;
       }
       if (!response.ok) throw Error('preview part');
+      // 服务端给每个分片打了"源文件"标记。四路同播时, 只要拿到的分片不是本格这一路
+      // (任何竞态/复用/串位都会造成这种结果), 就地丢弃并让本格重挂, 绝不让别的摄像头
+      // 的画面进入这个 SourceBuffer。这是内容级校验, 不依赖流程是否写对。
+      const srcTag = response.headers.get('X-Preview-Src') || '';
+      const wantSrc = String(file.f || String(file.url).split('/').pop() || '');
+      if (srcTag && wantSrc && srcTag !== wantSrc) {
+        readingPart = false;
+        // 连续拿到不属于本格的画面, 说明这一格的绑定已经坏了: 重挂这一路。
+        const miss = (+video.dataset.srcMismatch || 0) + 1;
+        video.dataset.srcMismatch = String(miss);
+        if (miss >= 3) {
+          video.dataset.srcMismatch = '0';
+          try { retryCamera(myCam); } catch (e) {}
+        }
+        retryAt = performance.now() + 200;
+        return;
+      }
       const data = await response.arrayBuffer();
       readingPart = false;
       if (request.signal.aborted || signal.aborted) return;
-      // 关键: 下载期间 video 可能已被 showClip 换到另一个源文件, 或者已经起了新的
+      // 下载期间 video 可能已被 showClip 换到另一个源文件, 或者已经起了新的
       // 分片流; 这个分片属于旧文件, 绝不能 append, 否则两种录像的画面会在这个
-      // buffer 里 2 秒交替闪现。
+      // buffer 里 2 秒交替闪现。cam 一并校验: 元素被换给别的摄像头后旧流也写不进来。
       if (video._mseToken !== token || video._mseOwner !== ownerUrl ||
-          video.dataset.fileUrl !== ownerUrl) return;
+          video.dataset.fileUrl !== ownerUrl || video.dataset.cam !== myCam) return;
       buffer.timestampOffset = index * seconds;
       try {
         buffer.appendBuffer(data);
@@ -4909,6 +4935,9 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
         const openParts = usesPreviewParts(file) ? (seconds, quality) => previewStream(v, file, seconds, quality, signal, streamFailed) : null;
         const url = await readySource(file, curQ, signal, openParts);
         if (signal.aborted) return;
+        // 异步期间这一格可能已经被别的片段/摄像头接管; 旧流程不许再写 src,
+        // 否则会把上一路的分片流挂到新格子的 video 上, 两格显示同一画面。
+        if (generation !== renderId || v.dataset.cam !== cam || v.dataset.fileUrl !== file.url) return;
         if (url) v.src = url;
         else setTimeout(() => { if (!signal.aborted) resolve(); }, 1500);
       } catch (e) { if (!signal.aborted) streamFailed(); }
@@ -5494,7 +5523,16 @@ function addLiveCameras(previous) {
   const files = new Map(group.vids.map(file => [file.cam, file]));
   const oldFiles = new Map(previous.vids.map(file => [file.cam, file]));
   const grid = byId('vgrid');
-  const cells = new Map([...grid.children].map(cell => [cell.dataset.cam, cell]));
+  // 同一摄像头只允许一个格子。旧实现用 new Map(children) 建表, 同一 cam 的重复
+  // 格子会被 Map 悄悄吞掉: 它既不会被清理也不会被重挂, 于是 grid 里多出一个格子,
+  // layoutPlayer 按 children.length 算行列 -> 2x2 变 2x3, 四路画面被挤小重排,
+  // 用户看到的就是"画面错乱 / 前视格子里冒出别人的车"。这里显式去重。
+  const cells = new Map();
+  for (const cell of [...grid.children]) {
+    const cam = cell.dataset.cam;
+    if (cells.has(cam)) { cell.remove(); continue; }
+    cells.set(cam, cell);
+  }
   const channels = camSel === 'all' ? allCameras : [camSel];
   for (const [camera, cell] of cells) {
     if (!channels.includes(camera) || (cell.querySelector('video') && oldFiles.get(camera)?.url !== files.get(camera)?.url)) {
@@ -12799,8 +12837,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Preview-Next-Part", str(data))
             self.end_headers()
             return
+        # X-Preview-Src: 这片数据来自哪个源文件。四路同播时前端据此校验"分片是否属于
+        # 本格这一路", 任何竞态导致的错配都会被拒收, 不会把别人的画面写进本格 buffer。
         self._send(200, data, "video/mp2t" if transport == "ts" else "video/mp4",
-                   watch=playback_watch(query), cache="private, max-age=600")
+                   watch=playback_watch(query), cache="no-store",
+                   extra=(("X-Preview-Src", os.path.basename(fp)),
+                          ("X-Preview-Part", str(int(index)))))
 
     # ---- 认证 ----
     def _cookie(self, name):
@@ -12954,10 +12996,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         return True
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8", watch="", cache=""):
+    def _send(self, code, body, ctype="text/html; charset=utf-8", watch="", cache="", extra=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if extra:
+            for key, val in extra:
+                self.send_header(key, val)
         # 页面/接口一律禁止缓存: 之前 HTML 没有任何缓存头, iOS Safari 会把旧页面留在内存里,
         # 升级后手机上仍然显示旧界面 (典型症状: 已经改了样式, 手机上还是老样子)
         if cache:
