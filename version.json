@@ -1,15 +1,15 @@
 {
-  "version": "26.0.44",
+  "version": "26.0.47",
   "date": "2026-12-03",
   "files": [
     "sentry-viewer.py"
   ],
   "notes": [
-    "用户确认真机现象只在 WiFi(公网远程)出现, 手机流量不出现 —— 与「高带宽下切换/换路更快, iOS 合成器保留帧更容易被多个 video 同时采样」吻合, 不是缓存串包、也不是数据错",
-    "封面响应头从 max-age=604800 改为 no-cache + ETag(mtime_ns+size), 未变回 304, 变了立刻拿新图",
-    "封面 URL 追加 &v=构建号, 让手机上已按旧头缓存 7 天的封面立即失效(改头对已缓存副本无效, 只能换 URL)",
-    "设备侧已清空 res-cache / thumbs / tel-cache / stitch-tmp, 封面全部按各自源文件重新生成: 四路封面 md5 互不相同, 目视分别为铁栅栏窗+两车、车顶特写、白车侧面、棕SUV侧面",
-    "26.0.41 的像素闸门全部保留: frameSig 像素指纹、staleOn 只认像素变化、staleOffIfCurrent 空操作、syncOverview/onwaiting 补罩、无超时撤罩",
-    "26.0.39 的分片 nonce/no-store、26.0.30 的导出面板样式保留"
+    "遮罩再加两条「有界放行」: ①元素 ended(这一路自己播到结尾)立即撤罩 ②已在上遮罩后前进≥0.5s且未 seek、readyState≥3 —— 解码器确实在按这一路缓冲出帧。之前只认像素变化, 片尾最后两秒或静止镜头上遮罩永远退不掉, 表现为某几格一直黑着",
+    "分片身份从 query 搬进路径: /api/pp/<key>/<part>.mp4 (key=文件+清晰度+编码版本的前16位 md5)。之前四路共用同一个路径 /api/playback-preview/part.mp4, 只有 query 不同; 公网(WiFi)链路上会缓存视频响应的中间层把 A 路的分片体当成 B 路返回, 表现就是两个格子同时闪同一张“别人的画面”",
+    "前端每个分片做归属校验: X-Preview-Key / X-Preview-Part / X-Preview-Src 三项必须与请求一致, 不一致就丢弃、换 nonce 重取(最多5次), 仍不对则这一路报“暂不可用”, 宁可黑一下也不显示错画面",
+    "设备侧取证: 本地直连 127.0.0.1:8080 与经 frps 公网 115.190.249.181:18080 取同一分片, 都返回 no-store + 正确 X-Preview-Src, 四路 md5 互不相同 —— 说明编码与缓存生成本身没问题, 问题在传输链路上的缓存层",
+    "/api/playback-source 在 parts 状态额外下发 key; HLS(index.m3u8 + ts) 与预热(cache_only) 同样走路径级地址",
+    "保留 26.0.39 的 nonce/no-store、26.0.41 的像素闸门、26.0.43/44 的封面 no-cache+ETag 与带版本号 URL"
   ]
 }

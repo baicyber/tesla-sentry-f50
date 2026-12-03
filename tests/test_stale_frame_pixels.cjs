@@ -134,20 +134,18 @@ function masked(v) { return v._classes.has('on'); }
   assert.ok(!masked(v), '降频轮询也要能捕捉到之后的画面变化');
 }
 
-// 5) 上遮罩时还没有任何帧 -> 第一帧只作基准, 不变就不撤
+// 5) 上遮罩时完全没有画面(元素还没解码) -> 没有旧帧可挡, 第一帧就撤罩
+//    否则静止场景(地库/墙)像素永远不变, 遮罩退不掉, 整格一直是黑的
 {
   const h = harness();
   const v = makeVideo();
   v.videoWidth = 0; v.videoHeight = 0;
   h.ctx.__on(v, 0);
-  h.step();
+  h.step(50);
+  assert.ok(masked(v), '还没有画面时先盖着');
   v.videoWidth = 1280; v.videoHeight = 960;
-  h.step();
-  h.step();
-  assert.ok(masked(v), '首帧仅作基准');
-  h.frame.value = 40;
-  h.step();
-  assert.ok(!masked(v), '基准之后画面变化应撤罩');
+  h.step(150);
+  assert.ok(!masked(v), '本来就没有旧帧, 第一帧应立刻撤罩');
 }
 
 // 6) 空白(全黑)帧不能当基准, 否则旧帧一出现就会被当成"新画面"
@@ -164,6 +162,44 @@ function masked(v) { return v._classes.has('on'); }
   h.frame.value = 150;             // 真正的新帧
   h.step();
   assert.ok(!masked(v), '真正的新帧应撤罩');
+}
+
+// 7) 片尾(ended): 缓冲已播到这一路自己的结尾, 屏上那帧只能是它自己的最后一帧
+//    -> 必须撤罩, 否则最后两秒整格一直黑着
+{
+  const h = harness();
+  const v = makeVideo();
+  h.ctx.__on(v, 0);
+  h.step();
+  assert.ok(masked(v), '上遮罩');
+  v.currentTime = 9.8; v.ended = true;
+  h.step(150);
+  assert.ok(!masked(v), 'ended 应立刻撤罩');
+}
+
+// 8) 已在播放且前进 >= 0.5s: 解码器确实在按这一路的缓冲出帧, 不是停在旧帧上等数据
+//    -> 有界放行(否则静止场景/片尾永远退不掉遮罩, 整格全黑)
+{
+  const h = harness();
+  const v = makeVideo();
+  h.ctx.__on(v, 0);
+  h.step(150);
+  v.currentTime = 0.6;                 // 前进 0.6s, readyState 4, 未 seek
+  h.step(150);                          // 累计 300ms, 还没到 1.2s 窗口
+  assert.ok(masked(v), '放行需要至少 1.2s 观察窗口');
+  for (let i = 0; i < 6; i++) h.step(150);
+  assert.ok(!masked(v), '播放确实在前进时应撤罩');
+}
+
+// 9) 前进但不足 0.5s(卡在同一帧上等数据) -> 不许撤罩
+{
+  const h = harness();
+  const v = makeVideo();
+  h.ctx.__on(v, 0);
+  h.step(150);
+  v.currentTime = 0.3;
+  for (let i = 0; i < 12; i++) h.step(150);   // 约 1.8s
+  assert.ok(masked(v), '只前进 0.3s 不能算在正常出帧');
 }
 
 console.log('stale frame pixel gate: ok');

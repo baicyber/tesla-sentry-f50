@@ -334,7 +334,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.44"
+APP_VERSION = "26.0.47"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4156,14 +4156,21 @@ async function readySource(file, quality, signal, openParts) {
     await new Promise(resolve => setTimeout(resolve, Math.min(500, Math.max(0, deadline - performance.now()))));
   }
   if (signal.aborted) return null;
-  const {state, seconds} = info;
-  if (state === 'parts' && openParts && !signal.aborted) return openParts(seconds, quality);
+  const {state, seconds, key} = info;
+  if (state === 'parts' && openParts && !signal.aborted) return openParts(seconds, quality, key || '');
   if (state === 'pending' || state === 'cooling') return null;
   if (state !== 'ready') throw Error('quality');
   return file.url + '?q=' + quality + '&exact=1&watch=' + watchId;
 }
 
-function previewStream(video, file, seconds, quality, signal, failed) {
+// 分片地址: 有路径级 key 时走 /api/pp/<key>/<name>, 身份写在路径里 ——
+// 公网链路上会缓存视频响应的中间层即使完全忽略 query, 也不可能把别路/别段命中过来。
+function previewPartURL(key, name, params) {
+  if (key) return '/api/pp/' + key + '/' + name + '?' + params;
+  return '/api/playback-preview/' + name + '?' + params;
+}
+
+function previewStream(video, file, seconds, quality, signal, failed, key) {
   video.dataset.parts = '1';
   // 每个视频元素一个一次性 nonce: 分片 URL 不与上一次挂载/上一个格子重复。
   // 远程(WiFi 公网)下并发高、连接复用频繁时, 浏览器或中间代理的媒体缓存会把别人的
@@ -4173,7 +4180,7 @@ function previewStream(video, file, seconds, quality, signal, failed) {
   const mime = previewMime(quality);
   if (!supportsPreviewMse(quality)) {
     params.set('at', String(clipOffset));
-    return '/api/playback-preview/index.m3u8?' + params;
+    return previewPartURL(key, 'index.m3u8', params);
   }
   video.dataset.mse = '1';
   video.dataset.startBuffer = '1';
@@ -4190,7 +4197,7 @@ function previewStream(video, file, seconds, quality, signal, failed) {
   let buffer, timer, fetching = null, stopped = false, retryAt = 0;
   let fetchingIndex = -1, fetchingPriority = 2, fetchingSeekRevision = 0;
   let waitingIndex = -1, waitingSeekRevision = -1, waitingSince = 0;
-  let finalPartEnd = 0;
+  let finalPartEnd = 0, badParts = 0;
   const total = Math.max(1, Math.ceil((file.duration - .08) / seconds));
   const position = () => video.dataset.positioning || video.seeking ? Number(video.dataset.seekTarget) : video.currentTime;
   const indexAt = pos => Math.min(total - 1, Math.max(0, Math.floor(pos / seconds)));
@@ -4310,13 +4317,31 @@ function previewStream(video, file, seconds, quality, signal, failed) {
       else params.delete('prime');
       if (camSel === 'all' && ahead) params.set('lead', String(Math.min(999, Math.round(bufferedLead * 10))));
       else params.delete('lead');
-      const response = await fetch('/api/playback-preview/part.mp4?' + params, {signal:request.signal});
+      const response = await fetch(previewPartURL(key, index + '.mp4', params), {signal:request.signal});
       if (response.status === 503) {
         if (performance.now() - waitingSince > 30000) throw Error('preview timeout');
         retryAt = performance.now() + 500;
         return;
       }
       if (!response.ok) throw Error('preview part');
+      // 归属校验: 响应头必须自证是"这一路 + 这一段"。真机取证过链路里存在会缓存视频
+      // 响应的中间层, 它把别的路/别的段塞回来时, 解码出来的就是"别人的画面"(两格同画面)。
+      // 对不上就当没拿到: 换 nonce 重取, 绝不 append 进这一路的缓冲区。
+      const hdr = response.headers && typeof response.headers.get === 'function'
+        ? (n) => response.headers.get(n) : () => null;
+      const hKey = hdr('X-Preview-Key');
+      const hPart = hdr('X-Preview-Part');
+      const hSrc = hdr('X-Preview-Src');
+      const expectSrc = (String(file.url).split('/').pop() || '');
+      const foreign = (hKey && key && hKey !== key) || (hPart != null && hPart !== String(index)) ||
+        (hSrc && expectSrc && hSrc !== expectSrc);
+      if (foreign) {
+        badParts++;
+        if (badParts >= 5) throw Error('preview part mismatch');
+        params.set('n', Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
+        retryAt = performance.now() + 150;
+        return;
+      }
       const data = await response.arrayBuffer();
       readingPart = false;
       if (request.signal.aborted || signal.aborted) return;
@@ -4460,6 +4485,9 @@ function staleOn(v, target) {
   v._staleFinish = finish;
   // 记录上遮罩那一刻屏幕上显示的帧(就是那块要挡住的旧帧), 之后只认像素变化。
   v._staleSig = frameSig(v);
+  // 上罩那一刻元素是否已经能出帧: 完全没有画面(新元素未解码)和"画面全黑"是两件事 ——
+  // 前者没有旧帧可挡, 第一帧就是这一路自己的画面; 后者必须继续等, 否则旧帧会被当成新帧放出来。
+  v._staleHadFrame = !!(v.videoWidth && v.videoHeight);
   const maskedAt = performance.now();
   const startAt = Number(v.currentTime) || 0;
   const poll = () => {
@@ -4467,8 +4495,14 @@ function staleOn(v, target) {
     const sig = frameSig(v);
     const elapsed = performance.now() - maskedAt;
     if (v._staleSig == null) {
-      // 之前完全没有帧(黑), 现在有帧了: 记为基准, 等它下一次变化再撤。
-      if (sig) v._staleSig = sig;
+      // 之前完全没有帧(黑), 现在有帧了。
+      if (sig) {
+        v._staleSig = sig;
+        // 挂载时本来就没有旧帧可挡(新元素、io 还没解码), 那这一帧只能是当前源的第一帧,
+        // 没有"别人的画面"可言 —— 立刻撤罩, 否则静止场景(地库/墙)会一直黑着。
+        // 只有"上罩时确实有帧"(切片段/纠偏 seek)才需要等像素变化。
+        if (!v._staleHadFrame && elapsed >= 80) { finish(); return; }
+      }
     } else if (sig) {
       const diff = sigDiff(sig, v._staleSig);
       // 场景切换/新帧到达才会有明显差异; 同一旧帧被反复呈现时 diff 恒为 0。
@@ -4482,8 +4516,19 @@ function staleOn(v, target) {
       finish();
       return;
     }
-    // 绝不因超时撤罩: 露出保留帧比黑屏更糟。长时间不变就降频继续等,
-    // 一旦像素真的变了立刻撤(静止画面黑一会儿是可以接受的, 闪别人的画面不行)。
+    // 上面判据只认"像素变了", 静止场景(地库墙面/车位)像素本来就不变: 一旦在
+    // 片尾或静止镜头上被盖上, 遮罩就永远退不掉, 整格一直是黑的。补两条有界放行:
+    //   1) ended —— 这一路自己的缓冲已经播到结尾, 屏上那帧只能是它自己的最后一帧;
+    //   2) 已经在播放(readyState>=3)、没在 seek、且比上罩时前进了半秒以上 ——
+    //      解码器确实在按这一路的缓冲出帧, 不是"停在旧帧上等数据"。
+    // 数据层已按 X-Preview-Key/Part/Src 校验归属, 不会再有别路的分片进来。
+    const advanced = Math.abs((Number(v.currentTime) || 0) - startAt);
+    if (v.ended || (elapsed >= 1200 && !v.seeking && v.readyState >= 3 && advanced >= .5)) {
+      finish();
+      return;
+    }
+    // 其余情况绝不因超时撤罩: 露出保留帧比黑屏更糟。长时间不变就降频继续等,
+    // 一旦像素真的变了立刻撤。
     v._staleTimer = setTimeout(poll, elapsed >= 3000 ? 500 : 150);
   };
   v.addEventListener('error', finish, {once:true});
@@ -4556,7 +4601,8 @@ async function cachePreviewFiles(files, slot, offset, nextClip) {
   const jobs = [];
   for (const file of files) {
     if (signal.aborted) return;
-    const source = await readySource(file, quality, signal, seconds => seconds).catch(() => null);
+    const source = await readySource(file, quality, signal,
+      (seconds, _q, key) => ({seconds, key})).catch(() => null);
     if (signal.aborted) return;
     if (typeof source === 'string') {
       if (nextClip && camSel !== 'all' && currentClip()?.key !== slot.nextKey) {
@@ -4565,11 +4611,11 @@ async function cachePreviewFiles(files, slot, offset, nextClip) {
       }
       continue;
     }
-    if (!(source > 0)) continue;
-    const end = Math.max(1, Math.ceil((file.duration - .08) / source));
-    const start = Math.min(end, Math.max(1, Math.ceil(previewLeadForQuality() * baseRate / source)));
-    const index = Math.floor(offset / source);
-    jobs.push({file, end, start, index, seconds: source});
+    if (!source || !(source.seconds > 0)) continue;
+    const end = Math.max(1, Math.ceil((file.duration - .08) / source.seconds));
+    const start = Math.min(end, Math.max(1, Math.ceil(previewLeadForQuality() * baseRate / source.seconds)));
+    const index = Math.floor(offset / source.seconds);
+    jobs.push({file, end, start, index, seconds: source.seconds, key: source.key || ''});
   }
   // 先给下一段的每路攒够起播缓存，再轮流补到片尾。
   for (const limit of (nextClip ? ['start', 'end'] : ['end'])) {
@@ -4583,7 +4629,7 @@ async function cachePreviewFiles(files, slot, offset, nextClip) {
         if (job.index >= job[limit]) continue;
         const query = new URLSearchParams({file: job.file.url, q: quality, part: job.index, ahead: '1', cache_only: '1'});
         if (limit === 'start') query.set('warm', '1');
-        const response = await fetch('/api/playback-preview/part.' + transport + '?' + query, {signal}).catch(() => null);
+        const response = await fetch(previewPartURL(job.key, job.index + '.' + transport, query), {signal}).catch(() => null);
         if (signal.aborted) return;
         if (!response || response.status === 503) {
           await new Promise(resolve => setTimeout(resolve, 750));
@@ -4809,7 +4855,7 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
     const streamFailed = () => { if (v._onStreamFail) v._onStreamFail(); };
     const resolve = async () => {
       try {
-        const openParts = usesPreviewParts(file) ? (seconds, quality) => previewStream(v, file, seconds, quality, signal, streamFailed) : null;
+        const openParts = usesPreviewParts(file) ? (seconds, quality, key) => previewStream(v, file, seconds, quality, signal, streamFailed, key) : null;
         const url = await readySource(file, curQ, signal, openParts);
         if (signal.aborted) return;
         if (url) v.src = url;
@@ -10652,14 +10698,30 @@ def notify_status():
     }
 
 
-def _variant_path(fp, qv):
-    """清晰度缓存文件路径; 源文件一变 (size/mtime) 自然换 key, 不会拿旧缓存糊弄"""
+def _variant_key(fp, qv):
+    """文件+清晰度+编码版本的缓存 key; 源文件一变 (size/mtime) 自然换 key, 不会拿旧缓存糊弄"""
     try:
         st = os.stat(fp)
     except OSError:
         return ""
-    key = hashlib.md5(("%s|%d|%d|%s|%s" % (fp, st.st_size, st.st_mtime, qv, RES_ENC_VER)).encode()).hexdigest()
-    return os.path.join(RES_DIR, key + ".mp4")
+    return hashlib.md5(("%s|%d|%d|%s|%s" % (fp, st.st_size, st.st_mtime, qv, RES_ENC_VER)).encode()).hexdigest()
+
+
+def _variant_path(fp, qv):
+    """清晰度缓存文件路径"""
+    key = _variant_key(fp, qv)
+    return os.path.join(RES_DIR, key + ".mp4") if key else ""
+
+
+def preview_key(fp, qv):
+    """分片地址的路径级身份 (短 key)。
+    真机取证: WiFi(公网)链路上存在会缓存视频响应的中间层, 之前分片的身份只写在
+    query 里 (/api/playback-preview/part.mp4?file=...&part=N), 四路用的是同一个路径,
+    缓存把 A 路的分片体当成 B 路的返回 —— 表现就是两个格子同时闪出同一张"别人的画面"。
+    把身份搬进路径 (/api/pp/<key>/<part>.mp4) 之后, 即使缓存完全忽略 query 也不可能串包:
+    同一 key + 同一 part 的缓存条目内容天然就是对的, 只是省了一次回源。"""
+    key = _variant_key(fp, qv)
+    return key[:16] if key else ""
 
 
 # 变体缓存 LRU: 命中时按节流把 mtime 刷成"最近使用时间", 让 res_cleanup 按热度淘汰,
@@ -12644,7 +12706,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _playback_preview(self, path):
+    def _playback_preview(self, path, path_key=None, path_part=None, path_transport=None):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         url = query.get("file", [""])[0]
         name = playback_archive_name(url)
@@ -12658,6 +12720,11 @@ class Handler(BaseHTTPRequestHandler):
             st = os.stat(fp)
         except FileNotFoundError:
             return self._send(404, b"missing", "text/plain")
+        # 路径级身份校验: /api/pp/<key>/... 的 key 必须真的是这个文件+清晰度算出来的。
+        # 对不上说明 URL 是旧的/伪造的, 直接 404, 免得把别的档位当这一路播。
+        key = preview_key(fp, quality)
+        if path_key is not None and (not key or path_key != key):
+            return self._send(404, b"stale preview url", "text/plain")
         duration = movie_duration(fp, st.st_size, st.st_mtime_ns)
         if not duration or not 0 < duration <= 3600:
             return self._send(422, b"invalid duration", "text/plain")
@@ -12680,13 +12747,19 @@ class Handler(BaseHTTPRequestHandler):
             if watch:
                 fields["watch"] = watch
             params = urllib.parse.urlencode(fields)
+            base = ("/api/pp/%s/" % key) if path_key is not None else "part.ts?"
             for index in range(total):
                 length = duration - index * seconds if index + 1 == total else seconds
                 ahead = int(index != min(total - 1, int(at / seconds)))
-                playlist.extend(("#EXTINF:%.6f," % length, "part.ts?" + params + "&part=%d&ahead=%d" % (index, ahead)))
+                if path_key is not None:
+                    playlist.append("#EXTINF:%.6f," % length)
+                    playlist.append("%s%d.ts?%s&part=%d&ahead=%d" % (base, index, params, index, ahead))
+                else:
+                    playlist.extend(("#EXTINF:%.6f," % length,
+                                     "part.ts?" + params + "&part=%d&ahead=%d" % (index, ahead)))
             playlist.append("#EXT-X-ENDLIST")
             return self._send(200, ("\n".join(playlist) + "\n").encode(), "application/vnd.apple.mpegurl")
-        index = query.get("part", [""])[0]
+        index = query.get("part", [""])[0] if path_part is None else path_part
         if not re.fullmatch(r"[0-9]{1,4}", index) or int(index) >= total:
             return self._send(400, b"invalid part", "text/plain")
         def connected():
@@ -12695,7 +12768,7 @@ class Handler(BaseHTTPRequestHandler):
                 return not readable or bool(self.connection.recv(1, socket.MSG_PEEK))
             except OSError:
                 return False
-        transport = "ts" if path.endswith(".ts") else "mp4"
+        transport = path_transport or ("ts" if path.endswith(".ts") else "mp4")
         ahead = query.get("ahead") == ["1"]
         prime = transport == "mp4" and query.get("prime") == ["1"]
         cache_only = query.get("cache_only") == ["1"]
@@ -12722,7 +12795,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(200, data, "video/mp2t" if transport == "ts" else "video/mp4",
                    watch=playback_watch(query), cache="no-store, no-transform",
-                   extra={"Vary": "*", "X-Preview-Src": os.path.basename(fp), "X-Preview-Part": index})
+                   extra={"Vary": "*", "X-Preview-Src": os.path.basename(fp),
+                          "X-Preview-Part": index, "X-Preview-Key": key})
 
     # ---- 认证 ----
     def _cookie(self, name):
@@ -13237,6 +13311,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._playback_preview(path)
             except ConnectionError:
                 pass  # A seek or camera change cancels the obsolete HTTP response.
+        elif re.fullmatch(r"/api/pp/[0-9a-f]{16}/(?:index\.m3u8|[0-9]{1,4}\.(?:mp4|ts))", path):
+            # 路径级分片地址: 身份写在路径里, 中间缓存即便忽略 query 也不会把别的路串过来。
+            m = re.fullmatch(r"/api/pp/([0-9a-f]{16})/(?:index\.m3u8|([0-9]{1,4})\.(mp4|ts))", path)
+            try:
+                self._playback_preview(path, path_key=m.group(1), path_part=m.group(2),
+                                      path_transport=m.group(3))
+            except ConnectionError:
+                pass
         elif path == "/api/playback-source":
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             name = playback_archive_name(query.get("file", [""])[0])
@@ -13250,7 +13332,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             state = playback_variant_state(fp, quality)
             if state in ("pending", "cooling") and query.get("parts") == ["1"]:
-                self._json({"state": "parts", "seconds": PREVIEW_PART_SECONDS})
+                self._json({"state": "parts", "seconds": PREVIEW_PART_SECONDS,
+                            "key": preview_key(fp, quality)})
             else:
                 self._json({"state": state})
         elif path == "/api/events":

@@ -27,6 +27,7 @@ async function player() {
       signal.addEventListener('abort',()=>{request.aborted=true; reject(Error('aborted'));});
     }),
     previewMime:()=>'',supportsPreviewMse:()=>true,hasPreviewLead:()=>false,
+    previewPartURL:(key,name,params)=>(key?'/api/pp/'+key+'/'+name:'/api/playback-preview/'+name)+'?'+params,
     bufferedPosition:(_v,at)=>at,PREVIEW_START_SECONDS:1.5,PREVIEW_HD_START_SECONDS:2.5,
     PREVIEW_HD_READ_AHEAD_SECONDS:12,editingSeek:false,wantedPlay:true,baseRate:1,
     camSel:'front',overviewPosition:null,watchId:'a'.repeat(32),onFailure:()=>{failures++;},

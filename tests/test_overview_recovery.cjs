@@ -353,6 +353,7 @@ function makeVideoStub(cam, opts = {}) {
       signal.addEventListener('abort', () => { req.aborted = true; reject(Error('aborted')); });
     }),
     previewMime: () => 'video/mp4; codecs="avc1.42C01E"',
+    previewPartURL: (key, name, params) => (key ? '/api/pp/' + key + '/' + name : '/api/playback-preview/' + name) + '?' + params,
     hasPreviewLead: () => true,
     bufferedPosition: (_v, at) => at,
     updateBufferedTimeline() {},
