@@ -94,6 +94,7 @@ cp "$SRC_DIR/scripts/tesla-gadget.sh" "$TSF_DIR/tesla-gadget.sh"
 cp "$SRC_DIR/scripts/tesla-usb-start.sh" "$TSF_DIR/tesla-usb-start.sh"
 cp "$SRC_DIR/scripts/tesla-sync.sh"   "$TSF_DIR/tesla-sync.sh"
 cp "$SRC_DIR/scripts/usb-selfheal.sh" "$TSF_DIR/usb-selfheal.sh"
+cp "$SRC_DIR/scripts/usb-relink.sh"  "$TSF_DIR/usb-relink.sh"
 cp "$SRC_DIR/scripts/tesla-img.sh"    "$TSF_DIR/tesla-img.sh"
 cp "$SRC_DIR/scripts/tsf-check.sh"    "$TSF_DIR/tsf-check.sh"
 cp "$SRC_DIR/scripts/tsf-storage.sh"  "$TSF_DIR/tsf-storage.sh"
@@ -226,9 +227,29 @@ EOF
         /etc/init.d/sentry-viewer disable 2>/dev/null || true
         rm -f /etc/init.d/sentry-viewer
     fi
-    chmod +x /etc/init.d/tesla-gadget /etc/init.d/tesla-viewer
+    cat > /etc/init.d/tesla-relink <<'EOF'
+#!/bin/sh /etc/rc.common
+# 空闲自动重连: 车机丢失"插入事件"后主动造一次介质变更/重新枚举, 让它重新挂载 U 盘
+START=98
+STOP=10
+USE_PROCD=1
+start_service() {
+    set -a; [ -f /etc/tesla-sentry.conf ] && . /etc/tesla-sentry.conf; set +a
+    TSF_DIR="${TSF_DIR:-/opt/tesla-sentry}"
+    [ -x "$TSF_DIR/usb-relink.sh" ] || return 0
+    procd_open_instance
+    procd_set_param command /bin/sh "$TSF_DIR/usb-relink.sh"
+    procd_set_param respawn 3600 5 0
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+stop_service() { :; }
+EOF
+    chmod +x /etc/init.d/tesla-gadget /etc/init.d/tesla-viewer /etc/init.d/tesla-relink
     /etc/init.d/tesla-gadget enable
     /etc/init.d/tesla-viewer enable
+    /etc/init.d/tesla-relink enable
 
     # 车机在线只读同步 (不挂载镜像, 车机无感, 新片段秒级进网页)
     cat > /etc/init.d/tesla-live <<EOF
