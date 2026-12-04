@@ -15,6 +15,7 @@ import hashlib
 from functools import lru_cache
 from collections import OrderedDict
 import math
+import shlex
 import shutil
 import signal
 import struct
@@ -310,6 +311,13 @@ LANG_RETRY = {"en":"Language download failed. Please retry.", "de":"Sprachpaket 
               "ru":"Не удалось загрузить язык. Попробуйте ещё раз."}
 for language, label in LANG_RETRY.items():
     LANG_TABLE[language]["语言包加载失败，请重试"] = label
+# 顶栏解码角标 (硬解 = 展锐 VPU, 软解 = FFmpeg)
+DEC_LABELS = {"en": ("HW dec", "SW dec"), "de": ("HW-Dec", "SW-Dec"), "fr": ("Déc. HW", "Déc. SW"),
+              "it": ("Dec. HW", "Dec. SW"), "es": ("Dec. HW", "Dec. SW"), "nl": ("HW-dec", "SW-dec"),
+              "ru": ("HW-дек.", "SW-дек."), "ja": ("HWデコード", "SWデコード"), "ko": ("HW 디코드", "SW 디코드")}
+for language, (hw_label, sw_label) in DEC_LABELS.items():
+    LANG_TABLE[language]["硬解"] = hw_label
+    LANG_TABLE[language]["软解"] = sw_label
 LANG_JS = json.dumps([[c, n] for c, n in LANG_NAMES], ensure_ascii=False, separators=(",", ":"))
 MAX_UPLOAD = 100 * 1024 * 1024  # 通用文件上传上限 100MB (皮肤/音频有自己的更小限制)
 MAX_JSON = 1024 * 1024          # 普通 JSON 接口请求体上限 1MB (文件管理/改密码/推送配置等)
@@ -334,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.47"
+APP_VERSION = "26.0.48"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -2210,6 +2218,16 @@ body.watching .library-page,body.settings-open .library-page { visibility:hidden
 .storwrap { max-width:none; margin:0 0 28px; padding:0; }
 .storcard { display:flex; flex-wrap:wrap; align-items:center; gap:24px; padding:14px 48px 14px 20px; border-radius:8px; background:var(--selected); border:1px solid var(--line); box-shadow:none; }
 .storcard #live { display:inline-flex!important; order:0; margin:0; flex-shrink:0; }
+/* 解码角标: 紧贴同步状态右侧, 硬解绿点 / 软解琥珀点 */
+.livestack { display:inline-flex; align-items:center; gap:6px; min-width:0; flex-shrink:0; order:0; }
+.decpill { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted);
+  background:var(--panel2); border:1px solid var(--line); border-radius:14px; padding:4px 10px;
+  white-space:nowrap; font-variant-numeric:tabular-nums; }
+.decpill[hidden] { display:none; }
+.decpill i { width:6px; height:6px; border-radius:50%; background:var(--muted2); flex:0 0 6px; }
+.decpill.hw { color:var(--text); border-color:rgba(76,195,138,.45); }
+.decpill.hw i { background:#4cc38a; }
+.decpill.sw i { background:#e0a33a; }
 .storwrap.status-only :is(.storage-brief,.storextra,.stortog) { display:none; }
 .storage-brief { width:clamp(180px,25vw,320px); min-width:0; }
 .storrow { font-size:13px; gap:12px; }
@@ -2376,6 +2394,7 @@ body.settings-open { overflow:hidden; }
   .storwrap { margin-bottom:12px; }
   .storcard { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px 12px; padding:8px 44px 8px 10px; }
   .storcard #live { grid-column:1 / -1; justify-self:start; min-width:0; max-width:100%; }
+  .storcard .livestack { grid-column:1 / -1; justify-self:start; max-width:100%; flex-wrap:wrap; }
   .storage-brief { width:auto; }
   .storcard .storrow { flex-wrap:wrap; justify-content:flex-start; gap:1px 6px; margin:0; }
   .storcard .storval { white-space:normal; overflow-wrap:anywhere; }
@@ -2616,7 +2635,7 @@ body.settings-open { overflow:hidden; }
 <main class="library-page">
 <nav class="storwrap status-only" id="storwrap">
   <div class="storcard" id="storcard">
-<span id="live" title="车机在线只读同步状态" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:4px 10px;white-space:nowrap"><span id="livedot" style="width:7px;height:7px;border-radius:50%;background:#5f6b76"></span><span id="livetxt">同步状态</span></span>
+<span class="livestack"><span id="live" title="车机在线只读同步状态" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:4px 10px;white-space:nowrap"><span id="livedot" style="width:7px;height:7px;border-radius:50%;background:#5f6b76"></span><span id="livetxt">同步状态</span></span><span id="decbadge" class="decpill" hidden><i></i><span id="dectxt">解码</span></span></span>
 <div class="storage-brief"><div class="storrow"><span class="storlab">车机 U 盘</span><span class="storval" id="storvusb"></span></div>
 <div class="storbar" id="storage-usb-bar"><i id="storvusbbar"></i></div>
 </div><div class="storage-brief"><div class="storrow"><span class="storlab">盒子归档</span><span class="storval" id="storarc"></span></div>
@@ -3360,6 +3379,25 @@ async function refreshLive() {
     dot.style.background = '#e8443f';
     txt.textContent = t('同步服务未运行');
   }
+  // 解码状态: 硬解 (VPU) / 软解 (FFmpeg)。硬解不可用时点灰, 悬停看原因和近期出片数。
+  const badge = document.getElementById('decbadge');
+  if (badge) {
+    const dec = live.dec;
+    if (dec) {
+      const hw = dec.mode === 'hw';
+      const label = t(hw ? '硬解' : '软解');
+      const now = document.getElementById('dectxt');
+      if (now.textContent !== label) now.textContent = label;
+      badge.hidden = false;
+      badge.classList.toggle('hw', hw);
+      badge.classList.toggle('sw', !hw);
+      badge.title = hw
+        ? `${t('硬解')} · VPU · ${dec.hw_parts} / ${dec.sw_parts}`
+        : `${t('软解')} · FFmpeg${dec.reason ? ' · ' + dec.reason : ''} · ${dec.hw_parts} / ${dec.sw_parts}`;
+    } else {
+      badge.hidden = true;
+    }
+  }
   // 同步状态常驻；容量尚未读到时只隐藏容量摘要。
   const sw = document.getElementById('storwrap');  const dk = live.disk;
   sw.classList.toggle('status-only', !(dk && dk.disk_total > 0));
@@ -4094,11 +4132,15 @@ function setCam(cam) {
 }
 
 const hlsPreview = document.createElement('video').canPlayType('application/vnd.apple.mpegurl');
+// 设备侧能不能硬解 (VPU) 由服务端渲染时决定: 硬解出的是 H.264 Main@4.1, 软解是 Baseline,
+// MSE 的 codec 声明必须跟实际码流一致, 否则 Safari 会直接拒绝 append。
+const HW_DEC = '__DEC_MODE__' === 'hw';
 const PREVIEW_START_SECONDS = 1.5;
 const PREVIEW_HD_START_SECONDS = 2;
 const PREVIEW_HD_RECOVERY_SECONDS = 2;
 const PREVIEW_HD_READ_AHEAD_SECONDS = 18;
 function previewMime(quality) {
+  if (HW_DEC) return 'video/mp4; codecs="avc1.4D4029"';
   return quality === '720p' ? 'video/mp4; codecs="avc1.42C01F"' : 'video/mp4; codecs="avc1.42C01E"';
 }
 function supportsPreviewMse(quality) {
@@ -4345,7 +4387,11 @@ function previewStream(video, file, seconds, quality, signal, failed, key) {
       const data = await response.arrayBuffer();
       readingPart = false;
       if (request.signal.aborted || signal.aborted) return;
-      buffer.timestampOffset = index * seconds;
+      // 硬解分片的段长不是整整 1 秒 (源片变帧率), 时间戳由服务端给出摆放偏移;
+      // 软解分片每段从 0 开始, 服务端同样会回 index*seconds, 行为不变。
+      const offRaw = hdr('X-Preview-Off');
+      const off = offRaw === null || offRaw === '' ? NaN : Number(offRaw);
+      buffer.timestampOffset = Number.isFinite(off) && off >= 0 ? off : index * seconds;
       try {
         buffer.appendBuffer(data);
       } catch (appendErr) {
@@ -8674,7 +8720,7 @@ def live_status():
     except Exception:
         pass
     return {"running": running, "pending": pending, "ago": ago, "last": last,
-            "disk": disk_usage(), "sys": sys_status()}
+            "disk": disk_usage(), "sys": sys_status(), "dec": decoder_status()}
 
 
 def active_skin():
@@ -10940,6 +10986,40 @@ def run_variant(cmd, wanted, jobs=None, key=None, preferred=None, hd_preview=Fal
             proc.wait()
 
 
+def _variant_hw(fp, qv, out, tmp, wanted, jobs):
+    """整片变体走 VPU: 先硬解+硬编出纯视频, 再把原片音轨 copy 回来 (音频不重编码)。"""
+    width, height, bitrate = RES_SCALE[qv]
+    tag = "v-%d-%d-%d" % (os.getpid(), threading.get_ident(), int(time.time() * 1000) % 100000)
+    host_dir = os.path.join(VPU_ANDROID_ROOT, VPU_TMP.lstrip("/"), tag)
+    try:
+        os.makedirs(os.path.dirname(host_dir), exist_ok=True)
+        _vpu_sweep(os.path.dirname(host_dir))
+        os.makedirs(host_dir, exist_ok=True)
+    except OSError:
+        return False
+    video = os.path.join(host_dir, "v.mp4")
+    try:
+        args = ("--format mp4 --codec h264 --out-file v.mp4 --width %d --height %d --fps 24 "
+                "--bitrate %d --gop-sec 2.0") % (width, height, bitrate * 1000)
+        if not run_variant(["sh", "-c", _vpu_script(fp, VPU_TMP + "/" + tag, args)], wanted, jobs, (fp, qv)):
+            return False
+        if not os.path.isfile(video) or not os.path.getsize(video):
+            return False
+        mux = ["sh", "-c", 'exec "$0" "$@"', FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error",
+               "-i", video, "-i", fp, "-map", "0:v:0", "-map", "1:a:0?", "-c", "copy",
+               "-movflags", "+faststart", "-f", "mp4", "-y", tmp]
+        if not run_variant(mux, wanted, jobs, (fp, qv)):
+            return False
+        if not os.path.isfile(tmp) or not os.path.getsize(tmp):
+            return False
+        os.replace(tmp, out)
+        _dec_note("hw")
+        schedule_res_cleanup()
+        return True
+    finally:
+        shutil.rmtree(host_dir, ignore_errors=True)
+
+
 def get_variant(fp, qv, slot=True, wanted=None, jobs=None):
     """返回 qv 清晰度的缓存文件路径; 没有就排队转码一份 (最多2个并发), 失败回退原文件。
     slot=False 表示调用方自己已持有 Q_SEM 名额 (后台预热用, 免得跟用户请求抢两个槽)"""
@@ -10966,6 +11046,12 @@ def get_variant(fp, qv, slot=True, wanted=None, jobs=None):
             return fp
         w, h, kbps = RES_SCALE[qv]
         tmp = out + ".%d_%d.tmp" % (os.getpid(), threading.get_ident())
+        if vpu_state()["ok"] and not _hw_blocked(fp):
+            try:
+                if _variant_hw(fp, qv, out, tmp, wanted, jobs):
+                    return out
+            except Exception:
+                _hw_failed(fp)
         # 子进程把 oom_score_adj 调回正数 (父进程是 -300 会被继承), OOM 时优先杀转码而不是主服务
         cmd = ["sh", "-c",
                'echo 300 > /proc/self/oom_score_adj 2>/dev/null; exec "$0" "$@"',
@@ -10979,6 +11065,7 @@ def get_variant(fp, qv, slot=True, wanted=None, jobs=None):
         try:
             if run_variant(cmd, wanted, jobs, (fp, qv)) and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
                 os.replace(tmp, out)
+                _dec_note("sw")
                 schedule_res_cleanup()
                 return out
         except Exception:
@@ -11109,6 +11196,193 @@ def playback_variant_state(fp, qv):
 
 
 PREVIEW_PART_SECONDS = 1
+
+# ---------------- VPU 硬解 (展锐 T760) ----------------
+# 5.4 内核 + /etc/init.d/vpu-load 载入 vpu.ko 后, chroot 进 Android 根分区跑官方 OMX 二进制:
+# 解码 / 1/2 缩放 / 编码全在 VPU 上, 360p 约 0.2s/秒素材 (ffmpeg 软解约 1.2s/秒), CPU 占用
+# 从 50%+ 掉到 15%。分片由 vpu_transcode 自己切 (init.mp4 + s_N.mp4)。
+# 源片是变帧率, 每段实际跨度 0.95~1.05s 不等 —— 所以把 init 拼到每段前面之后, 还要把
+# tfdt 平移到「片内绝对时间」, 前端按响应头 X-Preview-Off 摆放, 段边界才不会留空洞或重叠。
+VPU_ANDROID_ROOT = os.environ.get("TSF_VPU_ROOT") or "/opt/mu300/android"
+VPU_CHROOT_BIN = "/opt/vpu-runtime/vpu_transcode"
+VPU_TMP = "/tmp/tsf-vpu"          # chroot 内路径 (宿主机在 <root>/tmp/tsf-vpu)
+VPU_NODES = ("/dev/sprd_vsp", "/dev/ion")
+_vpu_lock = threading.Lock()
+_vpu_state = {"ok": False, "reason": "未探测", "at": 0.0}
+_vpu_load_at = 0.0
+DEC_STATS = {"hw": 0, "sw": 0, "hw_at": 0.0, "sw_at": 0.0}
+_dec_lock = threading.Lock()
+_hw_fail = {}
+_hw_fail_lock = threading.Lock()
+_vpu_sweep_at = 0.0
+
+
+def _dec_note(kind, parts=1):
+    with _dec_lock:
+        DEC_STATS[kind] += max(0, int(parts))
+        DEC_STATS[kind + "_at"] = time.time()
+
+
+def vpu_state(force=False):
+    """硬解能力探测 (缓存 20 秒): 二进制在不在 + 内核模块有没有把设备节点建出来。"""
+    now = time.monotonic()
+    with _vpu_lock:
+        if not force and now - _vpu_state["at"] < 20:
+            return dict(_vpu_state)
+        ok, reason = False, ""
+        if os.environ.get("TSF_VPU", "") == "0":
+            reason = "已关闭 (TSF_VPU=0)"
+        elif not os.access(VPU_ANDROID_ROOT + VPU_CHROOT_BIN, os.X_OK):
+            reason = "缺少 vpu_transcode"
+        elif not all(os.path.exists(n) for n in VPU_NODES):
+            reason = "VPU 内核模块未加载"
+        else:
+            ok = True
+        _vpu_state.update({"ok": ok, "reason": reason, "at": now})
+        return dict(_vpu_state)
+
+
+def vpu_try_load():
+    """模块掉线/刚开机时后台补一次 vpu.ko, 5 分钟内不重复尝试; 本次请求先走软解。"""
+    global _vpu_load_at
+    now = time.monotonic()
+    if now - _vpu_load_at < 300:
+        return
+    _vpu_load_at = now
+
+    def run():
+        try:
+            subprocess.run(["/etc/init.d/vpu-load", "start"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+        except Exception:
+            pass
+        vpu_state(force=True)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def decoder_status():
+    """页面顶栏的解码状态: 有没有硬解能力 + 最近实际走的是哪条路。"""
+    st = vpu_state()
+    with _dec_lock:
+        stats = dict(DEC_STATS)
+    # 软解时间戳比硬解新且还在两分钟内, 才算「正在软解」; 偶发一段回退不至于让角标永久变灰
+    fallback = stats["sw_at"] > stats["hw_at"] and time.time() - stats["sw_at"] < 120
+    hw = bool(st["ok"]) and not fallback
+    return {"hw": bool(st["ok"]), "mode": "hw" if hw else "sw",
+            "engine": "vpu" if hw else "ffmpeg", "reason": st["reason"],
+            "hw_parts": stats["hw"], "sw_parts": stats["sw"],
+            "hw_age": int(time.time() - stats["hw_at"]) if stats["hw_at"] else None}
+
+
+def _mp4_box(buf, pos, end):
+    if pos + 8 > end:
+        return None
+    size = int.from_bytes(buf[pos:pos + 4], "big")
+    kind = bytes(buf[pos + 4:pos + 8])
+    head = 8
+    if size == 1:
+        if pos + 16 > end:
+            return None
+        size = int.from_bytes(buf[pos + 8:pos + 16], "big")
+        head = 16
+    elif size == 0:
+        size = end - pos
+    if size < head or pos + size > end:
+        return None
+    return kind, size, head
+
+
+def _mp4_find(buf, kind, start, end):
+    pos = start
+    while True:
+        box = _mp4_box(buf, pos, end)
+        if not box:
+            return None
+        if box[0] == kind:
+            return pos, box[1], box[2]
+        pos += box[1]
+
+
+def fmp4_timescale(data):
+    """init 段 mdhd 的 timescale (vpu_transcode 固定 90000, 取不到就按 90000 算)"""
+    moov = _mp4_find(data, b"moov", 0, len(data))
+    if not moov:
+        return 90000
+    pos, size, head = moov
+    for name in (b"trak", b"mdia", b"mdhd"):
+        found = _mp4_find(data, name, pos + head, pos + size)
+        if not found:
+            return 90000
+        pos, size, head = found
+    body = pos + head
+    if body + 16 > len(data):
+        return 90000
+    off = body + 4 + (16 if data[body] == 1 else 8)
+    try:
+        return int.from_bytes(data[off:off + 4], "big") or 90000
+    except Exception:
+        return 90000
+
+
+def _fmp4_tfdt(data):
+    """返回 (偏移, 字节数) —— moof/traf/tfdt 里 baseMediaDecodeTime 的位置。"""
+    moof = _mp4_find(data, b"moof", 0, len(data))
+    if not moof:
+        return None
+    pos, size, head = moof
+    traf = _mp4_find(data, b"traf", pos + head, pos + size)
+    if not traf:
+        return None
+    pos, size, head = traf
+    tfdt = _mp4_find(data, b"tfdt", pos + head, pos + size)
+    if not tfdt:
+        return None
+    pos, size, head = tfdt
+    body = pos + head
+    width = 8 if data[body] == 1 else 4
+    off = body + 4
+    if off + width > pos + size:
+        return None
+    return off, width
+
+
+def fmp4_shift_tfdt(seg, ticks):
+    """把分片的时间戳整体平移 ticks; 找不到 tfdt 返回 None。"""
+    found = _fmp4_tfdt(seg)
+    if not found:
+        return None
+    off, width = found
+    value = int.from_bytes(seg[off:off + width], "big") + ticks
+    if value < 0:
+        return None
+    out = bytearray(seg)
+    out[off:off + width] = value.to_bytes(width, "big")
+    return bytes(out)
+
+
+def fmp4_tfdt_seconds(data):
+    """分片首帧时间(秒)。硬解分片是片内绝对时间, 软解分片每段从 0 开始。"""
+    found = _fmp4_tfdt(data)
+    if not found:
+        return None
+    off, width = found
+    return int.from_bytes(data[off:off + width], "big") / float(fmp4_timescale(data) or 90000)
+
+
+def _hw_blocked(fp):
+    with _hw_fail_lock:
+        until = _hw_fail.get(fp)
+        return bool(until and until > time.monotonic())
+
+
+def _hw_failed(fp):
+    with _hw_fail_lock:
+        if len(_hw_fail) > 256:
+            _hw_fail.clear()
+        _hw_fail[fp] = time.monotonic() + 600
+
+
 _part_cleanup_at = 0
 _part_queue_changed = threading.Condition()
 _part_waiters = []
@@ -11128,6 +11402,121 @@ def _preview_batch_size(quality, ahead, warm, startup_boost, cache_only=False):
     return 6
 
 
+def _vpu_sweep(root_dir):
+    """偶尔清一次硬解临时目录: 服务被 kill 时 finally 跑不到, 会留下半截 init/seg。"""
+    global _vpu_sweep_at
+    now = time.time()
+    if now - _vpu_sweep_at < 900:
+        return
+    _vpu_sweep_at = now
+    try:
+        for ent in os.scandir(root_dir):
+            try:
+                if ent.is_dir() and now - ent.stat().st_mtime > 7200:
+                    shutil.rmtree(ent.path, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _vpu_script(src, out_dir, args):
+    """chroot 进 Android 根跑 vpu_transcode: 源文件和输出目录都用 fd 传, 不需要 bind mount。"""
+    return ("unset LD_PRELOAD LD_LIBRARY_PATH; echo 300 > /proc/self/oom_score_adj 2>/dev/null; "
+            "exec 3<%s; exec chroot %s %s --in-fd 3 --out-dir %s %s") % (
+                shlex.quote(src), shlex.quote(VPU_ANDROID_ROOT), shlex.quote(VPU_CHROOT_BIN),
+                shlex.quote(out_dir), args)
+
+
+def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, preferred, fast_hd,
+                             startup_boost=False):
+    """VPU 硬解 + 硬编 出这一批分片; 一个字节都没出来就返回 False, 让调用方回退 ffmpeg。"""
+    if not vpu_state()["ok"]:
+        return False
+    width, height, bitrate = RES_SCALE[quality]
+    seconds = PREVIEW_PART_SECONDS
+    tag = "p-%d-%d-%d" % (os.getpid(), threading.get_ident(), int(time.time() * 1000) % 100000)
+    host_dir = os.path.join(VPU_ANDROID_ROOT, VPU_TMP.lstrip("/"), tag)
+    try:
+        os.makedirs(os.path.dirname(host_dir), exist_ok=True)
+        _vpu_sweep(os.path.dirname(host_dir))
+        os.makedirs(host_dir, exist_ok=True)
+    except OSError:
+        return False
+    args = ("--format hls --codec h264 --ss %.3f --dur %.3f --start-index 0 --seg-sec %d "
+            "--max-segs %d --width %d --height %d --fps 24 --bitrate %d --gop-sec 2.0 "
+            "--init-name init.mp4 --seg-prefix s_ --seg-ext .mp4 --tfdt-mode rel") % (
+                index * seconds, count * seconds + .15, seconds, count,
+                width, height, bitrate * 1000)
+    published = []
+
+    def publish(finished=False):
+        try:
+            with open(os.path.join(host_dir, "init.mp4"), "rb") as f:
+                init = f.read()
+        except OSError:
+            return
+        if len(init) < 32:
+            return
+        # 每段单独拼 init 才是自带 moov 的完整 fMP4 (和软解分片同一种喂法),
+        # 再把 tfdt 平移到片内绝对时间, 段与段之间按真实时间无缝接上。
+        base = int(round(index * seconds * fmp4_timescale(init)))
+        moved = False
+        for step in range(count):
+            part = index + step
+            if part in published:
+                continue
+            if not finished and not os.path.exists(os.path.join(host_dir, "s_%d.mp4" % (step + 1))):
+                break
+            try:
+                with open(os.path.join(host_dir, "s_%d.mp4" % step), "rb") as f:
+                    seg = f.read()
+            except OSError:
+                break
+            if not seg:
+                break
+            shifted = fmp4_shift_tfdt(seg, base)
+            if shifted is None:
+                break
+            tmp = "%s%d.%d_%d.tmp" % (prefix, part, os.getpid(), threading.get_ident())
+            try:
+                with open(tmp, "wb") as f:
+                    f.write(init)
+                    f.write(shifted)
+                os.replace(tmp, "%s%d.%s" % (prefix, part, "mp4"))
+            except OSError:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                break
+            published.append(part)
+            moved = True
+        if moved:
+            with _part_ready_changed:
+                _part_ready_changed.notify_all()
+
+    complete = False
+    try:
+        complete = run_variant(["sh", "-c", _vpu_script(fp, VPU_TMP + "/" + tag, args)], connected,
+                               preferred=preferred, hd_preview=fast_hd, startup_boost=fast_hd and startup_boost,
+                               on_poll=publish, poll_interval=0.04)
+        publish(True)
+    finally:
+        try:
+            shutil.rmtree(host_dir, ignore_errors=True)
+        except Exception:
+            pass
+    if published:
+        _dec_note("hw", len(published))
+    elif complete:
+        # 只有「跑完了却一段都没出来」才算这个文件硬解失败。
+        # 被前端换 seek / 别的格子抢占而中途取消时也会返回 False —— 那不是失败,
+        # 拉黑它反而会让这个文件十分钟内一直退回软解。
+        _hw_failed(fp)
+    return bool(published)
+
+
 def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead, connected, warm=False,
                           startup_boost=False, cache_only=False):
     seconds = PREVIEW_PART_SECONDS
@@ -11140,6 +11529,20 @@ def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead
         if os.path.isfile("%s%d.%s" % (prefix, index + step, transport)):
             count = step
             break
+    if count <= 0:
+        return
+    # 大核轮转: 软解按片段序号错开, 硬解只留一路核给它跑 shell/NEON 辅助
+    cam = cam_of(os.path.basename(fp))
+    camera_index = CAM_ORDER6.index(cam) if cam in CAM_ORDER6 else 0
+    rot_pool = _BIG_CORE_ROTATIONS if cores >= 3 else _BIG_CORE_ROTATIONS_2
+    preferred = rot_pool[(index + camera_index) % len(rot_pool)]
+    if transport == "mp4" and not _hw_blocked(fp):
+        try:
+            if _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, preferred,
+                                        fast_hd, startup_boost):
+                return
+        except Exception:
+            _hw_failed(fp)
     length = duration - index * seconds if index + count == end else count * seconds
     width, height, bitrate = RES_SCALE[quality]
     level = "3.1" if quality == "720p" else "3.0"
@@ -11190,15 +11593,12 @@ def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead
                 _part_ready_changed.notify_all()
 
     try:
-        # Rotate across the big A76 cores (4..7) so heat stays distributed across thermal zones
-        # while avoiding asymmetric big+little thread stalls.
-        cam = cam_of(os.path.basename(fp))
-        camera_index = CAM_ORDER6.index(cam) if cam in CAM_ORDER6 else 0
-        rot_pool = _BIG_CORE_ROTATIONS if cores >= 3 else _BIG_CORE_ROTATIONS_2
-        preferred = rot_pool[(index + camera_index) % len(rot_pool)]
         complete = run_variant(cmd + ["-y", tmp], connected, preferred=preferred, hd_preview=fast_hd,
                                startup_boost=fast_hd and startup_boost, on_poll=publish, poll_interval=0.04)
         publish(complete)
+        if complete and transport == "mp4":
+            # 只统计 MSE 分片: iOS 的 HLS(.ts) 一直是 ffmpeg 出片, 混进来会把角标永久压成软解
+            _dec_note("sw", len(published) or count)
     finally:
         for part in range(index, index + count):
             try:
@@ -12647,11 +13047,12 @@ def text_representations(body):
     return {coding: (data, '"' + hashlib.sha256(data).hexdigest() + '"') for coding, data in variants.items()}
 
 
-@lru_cache(maxsize=4)
-def homepage_representations(style):
+@lru_cache(maxsize=8)
+def homepage_representations(style, dec="sw"):
     sponsor_ver = hashlib.md5(b"".join(SPONSOR_BYTES[k] for k in sorted(SPONSOR_BYTES))).hexdigest()[:10]
     html = (HTML.replace("__DEVICE_STYLE__", style).replace("__CAT_NAMES__", json.dumps(CAT_NAMES, ensure_ascii=False))
-            .replace("__LANGS__", LANG_JS).replace("__APP_VER__", VIEWER_BUILD).replace("__SPONSOR_VER__", sponsor_ver))
+            .replace("__LANGS__", LANG_JS).replace("__APP_VER__", VIEWER_BUILD).replace("__SPONSOR_VER__", sponsor_ver)
+            .replace("__DEC_MODE__", "hw" if dec == "hw" else "sw"))
     return text_representations(html.encode("utf-8"))
 
 
@@ -12793,10 +13194,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Preview-Next-Part", str(data))
             self.end_headers()
             return
+        # 分片摆放偏移: 硬解分片自带片内绝对时间戳 (每段真实跨度 0.95~1.05s 不等),
+        # 直接按 index*seconds 摆会在段边界留空洞; 软解分片每段从 0 开始, 照旧用 index*seconds。
+        off = int(index) * seconds
+        if transport == "mp4":
+            try:
+                pts = fmp4_tfdt_seconds(data)
+                if pts is not None and abs(pts - off) <= .3:
+                    off = 0.0
+            except Exception:
+                pass
         self._send(200, data, "video/mp2t" if transport == "ts" else "video/mp4",
                    watch=playback_watch(query), cache="no-store, no-transform",
                    extra={"Vary": "*", "X-Preview-Src": os.path.basename(fp),
-                          "X-Preview-Part": index, "X-Preview-Key": key})
+                          "X-Preview-Part": index, "X-Preview-Key": key,
+                          "X-Preview-Off": "%.6f" % off})
 
     # ---- 认证 ----
     def _cookie(self, name):
@@ -12906,7 +13318,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _viewer_text(self, path):
         if path in ("/", "/index.html"):
-            variants = homepage_representations(load_settings()["ui_style"])
+            variants = homepage_representations(load_settings()["ui_style"],
+                                                "hw" if vpu_state()["ok"] else "sw")
             ctype = "text/html; charset=utf-8"
             policy = "private, no-cache"
         elif path.startswith("/i18n/"):

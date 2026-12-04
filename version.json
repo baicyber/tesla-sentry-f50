@@ -1,15 +1,15 @@
 {
-  "version": "26.0.47",
-  "date": "2026-12-03",
+  "version": "26.0.48",
+  "date": "2026-12-04",
   "files": [
     "sentry-viewer.py"
   ],
   "notes": [
-    "遮罩再加两条「有界放行」: ①元素 ended(这一路自己播到结尾)立即撤罩 ②已在上遮罩后前进≥0.5s且未 seek、readyState≥3 —— 解码器确实在按这一路缓冲出帧。之前只认像素变化, 片尾最后两秒或静止镜头上遮罩永远退不掉, 表现为某几格一直黑着",
-    "分片身份从 query 搬进路径: /api/pp/<key>/<part>.mp4 (key=文件+清晰度+编码版本的前16位 md5)。之前四路共用同一个路径 /api/playback-preview/part.mp4, 只有 query 不同; 公网(WiFi)链路上会缓存视频响应的中间层把 A 路的分片体当成 B 路返回, 表现就是两个格子同时闪同一张“别人的画面”",
-    "前端每个分片做归属校验: X-Preview-Key / X-Preview-Part / X-Preview-Src 三项必须与请求一致, 不一致就丢弃、换 nonce 重取(最多5次), 仍不对则这一路报“暂不可用”, 宁可黑一下也不显示错画面",
-    "设备侧取证: 本地直连 127.0.0.1:8080 与经 frps 公网 115.190.249.181:18080 取同一分片, 都返回 no-store + 正确 X-Preview-Src, 四路 md5 互不相同 —— 说明编码与缓存生成本身没问题, 问题在传输链路上的缓存层",
-    "/api/playback-source 在 parts 状态额外下发 key; HLS(index.m3u8 + ts) 与预热(cache_only) 同样走路径级地址",
-    "保留 26.0.39 的 nonce/no-store、26.0.41 的像素闸门、26.0.43/44 的封面 no-cache+ETag 与带版本号 URL"
+    "实时预览与整片变体接入展锐 T760 VPU 硬解: chroot 进 Android 根分区跑官方 OMX 二进制 (vpu_transcode), 解码 / 1/2 缩放 / 编码全在硬件上, 360p 出片约 0.2s/秒素材 (ffmpeg 软解约 1.2s/秒), CPU 占用从 50%+ 降到 15% 左右",
+    "硬解分片由 vpu_transcode 自己切 (init.mp4 + s_N.mp4), 每段前面拼上 init 才是自带 moov 的完整 fMP4; 源片是变帧率, 每段实际跨度 0.95~1.05s, 所以把 tfdt 平移到片内绝对时间, 并用响应头 X-Preview-Off 告诉前端摆放偏移 —— 段边界既不留空洞也不重叠",
+    "前端 MSE 的 codec 声明跟着走: 硬解是 H.264 Main@4.1 (avc1.4D4029), 软解仍是 Baseline, 由服务端渲染页面时决定, 避免 Safari 因声明与码流不一致拒绝 append",
+    "顶栏同步状态右侧新增解码角标: 绿点=硬解 (VPU), 琥珀点=软解 (FFmpeg); 悬停显示近期硬解/软解出片数, 硬解不可用时显示原因 (如内核模块未加载)",
+    "任何一步不成立都自动回退 ffmpeg 软解 (非 mp4 传输 / 非 h264 源 / 硬解失败), 失败的文件 10 分钟内不再尝试硬解; VPU 模块掉线时后台自动补载一次 vpu.ko",
+    "硬解可用性探测: /opt/mu300/android/opt/vpu-runtime/vpu_transcode 可执行 + /dev/sprd_vsp、/dev/ion 存在; TSF_VPU=0 可强制关闭"
   ]
 }
