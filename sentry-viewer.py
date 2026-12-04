@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.49"
+APP_VERSION = "26.0.50"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -11428,8 +11428,30 @@ def _vpu_script(src, out_dir, args):
                 shlex.quote(out_dir), args)
 
 
+def _mux_ts(part_mp4, out, start_seconds):
+    """把硬解出的单段 fMP4 换成 mpegts: 只换封装, 不重编码 (iOS HLS 走这条路)。"""
+    tmp = "%s.%d_%d.tmp" % (out, os.getpid(), threading.get_ident())
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+           "-i", part_mp4, "-map", "0:v:0", "-c", "copy",
+           "-muxdelay", "0", "-muxpreload", "0",
+           "-output_ts_offset", "%.6f" % start_seconds, "-f", "mpegts", tmp]
+    try:
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=30)
+        if os.path.getsize(tmp) > 0:
+            os.replace(tmp, out)
+            return True
+    except Exception:
+        pass
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    return False
+
+
 def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, preferred, fast_hd,
-                             startup_boost=False):
+                             startup_boost=False, transport="mp4"):
     """VPU 硬解 + 硬编 出这一批分片; 一个字节都没出来就返回 False, 让调用方回退 ffmpeg。"""
     if not vpu_state()["ok"]:
         return False
@@ -11478,6 +11500,28 @@ def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, prefe
             shifted = fmp4_shift_tfdt(seg, base)
             if shifted is None:
                 break
+            if transport == "ts":
+                # HLS 分片要 mpegts: 先把 init+seg 落成临时 fMP4, 再 copy 成 .ts。
+                # PTS 用这一段自己的绝对时间, 前后段无缝; 只换壳, 不重编码。
+                raw = os.path.join(host_dir, "p_%d.mp4" % step)
+                try:
+                    with open(raw, "wb") as f:
+                        f.write(init)
+                        f.write(shifted)
+                except OSError:
+                    break
+                start = fmp4_tfdt_seconds(shifted)
+                if start is None:
+                    start = part * seconds
+                if not _mux_ts(raw, "%s%d.ts" % (prefix, part), start):
+                    break
+                try:
+                    os.unlink(raw)
+                except OSError:
+                    pass
+                published.append(part)
+                moved = True
+                continue
             tmp = "%s%d.%d_%d.tmp" % (prefix, part, os.getpid(), threading.get_ident())
             try:
                 with open(tmp, "wb") as f:
@@ -11536,10 +11580,10 @@ def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead
     camera_index = CAM_ORDER6.index(cam) if cam in CAM_ORDER6 else 0
     rot_pool = _BIG_CORE_ROTATIONS if cores >= 3 else _BIG_CORE_ROTATIONS_2
     preferred = rot_pool[(index + camera_index) % len(rot_pool)]
-    if transport == "mp4" and not _hw_blocked(fp):
+    if not _hw_blocked(fp):
         try:
             if _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, preferred,
-                                        fast_hd, startup_boost):
+                                        fast_hd, startup_boost, transport):
                 return
         except Exception:
             _hw_failed(fp)
@@ -11602,8 +11646,8 @@ def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead
         complete = run_variant(cmd + ["-y", tmp], connected, preferred=preferred, hd_preview=fast_hd,
                                startup_boost=fast_hd and startup_boost, on_poll=publish, poll_interval=0.04)
         publish(complete)
-        if complete and transport == "mp4":
-            # 只统计 MSE 分片: iOS 的 HLS(.ts) 一直是 ffmpeg 出片, 混进来会把角标永久压成软解
+        if complete:
+            # HLS(.ts) 现在也能走硬解, 回退到 ffmpeg 同样要记账, 否则角标会一直显示「硬解」
             _dec_note("sw", len(published) or count)
     finally:
         for part in range(index, index + count):
