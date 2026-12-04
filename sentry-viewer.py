@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.48"
+APP_VERSION = "26.0.49"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -11546,6 +11546,12 @@ def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead
     length = duration - index * seconds if index + count == end else count * seconds
     width, height, bitrate = RES_SCALE[quality]
     level = "3.1" if quality == "720p" else "3.0"
+    # 页面按 VPU 可用与否声明 MSE codec (硬解 Main@4.1 / 软解 Baseline)。硬解开着但
+    # 某一批回退 ffmpeg 时, 软解也必须出 Main@4.1 —— 同一个 SourceBuffer 收到 profile
+    # 不符的码流会被 Safari 直接拒收, 那一格就黑了。
+    profile = "main" if transport == "mp4" and vpu_state()["ok"] else "baseline"
+    if profile == "main":
+        level = "4.1"
     scale = "scale=%d:%d:flags=fast_bilinear" % (width, height)
     threads = "3" if cores >= 3 else "2"
     use_ultrafast = fast_hd or cores <= 2
@@ -11556,7 +11562,7 @@ def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead
            "-frames:v", str(max(1, math.ceil(length * 24 - .0001))), "-map", "0:v:0", "-an", "-filter_threads", "1",
            "-vf", "setpts=PTS-STARTPTS,fps=24:start_time=0," + scale + ",tpad=stop_mode=clone:stop_duration=0.1",
            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-           "-profile:v", "baseline", "-level", level, "-threads:v", threads, *enc_flags,
+           "-profile:v", profile, "-level", level, "-threads:v", threads, *enc_flags,
            "-b:v", "%dk" % bitrate, "-maxrate", "%dk" % (bitrate * 3 // 2), "-bufsize", "%dk" % (bitrate * 3),
            "-g", str(24 * seconds), "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*%d)" % seconds,
            "-f", "segment", "-segment_time_delta", "0.020833", "-segment_start_number", str(index)]
@@ -13200,7 +13206,10 @@ class Handler(BaseHTTPRequestHandler):
         if transport == "mp4":
             try:
                 pts = fmp4_tfdt_seconds(data)
-                if pts is not None and abs(pts - off) <= .3:
+                # 硬解分片自带片内绝对时间, 直接按它摆; 软解每段都从 0 开始, 用 index*seconds。
+                # 容差按「片内变帧率累计漂移」算 (每段最多一帧 ~42ms), 不用固定 0.3s:
+                # 一批段数多时固定窗口会误判成软解, 反而摆出重叠/空洞。
+                if pts is not None and (int(index) == 0 or abs(pts - off) <= int(index) * 0.05 + .2):
                     off = 0.0
             except Exception:
                 pass
