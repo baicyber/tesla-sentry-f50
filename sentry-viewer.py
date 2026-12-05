@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.55"
+APP_VERSION = "26.0.56"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -9780,12 +9780,16 @@ def _clip_secs(path):
     return v
 
 
-def _push_window(cat, name, dur=30, lead=5.0):
-    """挑出推送视频要用的源窗口: 目标「触发点前 lead 秒起, 连续 dur 秒」。
+def _push_window(cat, name, dur=30, lead=None):
+    """挑出推送视频要用的源窗口, 两种事件两套规则:
+    - 哨兵告警: 「触发点前 5 秒起, 向后连续 dur 秒」, 能看清人是怎么走过来的;
+    - 手动保存 (点图标 / 按喇叭): 「按下按钮前的那 dur 秒」, 窗口终点正好落在触发时刻,
+      整窗向前回溯 —— 保存时刻之后车机就停录了, 往后截没有素材。
     车机录到「保存那一刻 / 事件结束」就停, 事件最后一段常常只有十几秒, 而触发点正好
     落在里面 —— 只截这一段, 视频就只剩十几秒 (实测 21:53:16 的手动保存推出去只有 15s)。
-    这里把同一路相邻片段按拼接时间轴接起来: 触发点之后素材不够时整窗向前回溯, 而不是
-    把视频截短 (素材无论如何不足 dur 时才按实际长度出货)。
+    这里把同一路相邻片段按拼接时间轴接起来: 素材不够时整窗向前回溯, 而不是把视频截短
+    (素材无论如何不足 dur 时才按实际长度出货)。
+    lead 为 None 时按事件类型自动取; 显式传值可覆盖。
     返回 (paths, ss, win, meta); paths 按时间正序, ss 是拼接轴上的起点, win 为可用时长。"""
     d = os.path.join(ARCHIVE, cat, name)
     meta = {}
@@ -9823,6 +9827,12 @@ def _push_window(cat, name, dur=30, lead=5.0):
     except Exception:
         ts = None
     dur = max(5, min(60, int(round(float(dur or 30)))))
+    # 手动保存的判定与前端一致: SavedClips 且 reason 不以 sentry_ 开头。
+    manual = cat == "SavedClips" and not str(meta.get("reason") or "").startswith("sentry_")
+    if lead is None:
+        lead = float(dur) if manual else 5.0
+    else:
+        lead = max(0.0, float(lead))
     idx, off = 0, 1.0
     if ts is not None:
         for i, s in enumerate(segs):
@@ -9831,9 +9841,15 @@ def _push_window(cat, name, dur=30, lead=5.0):
     off = max(0.0, off)
     # 常见情况: 触发段本身就够长, 单段即可 (不翻整条事件, 省掉十几次 ffprobe)
     d0 = _clip_secs(segs[idx][1])
-    ss0 = max(0.0, off - lead)
-    if d0 >= dur and ss0 + dur <= d0:
-        return [segs[idx][1]], ss0, float(dur), meta
+    if manual:
+        # 窗口终点贴触发时刻 (取实际素材末尾, 避免 timestamp 落在文件末尾之后)
+        end0 = min(off, d0)
+        if end0 >= dur:
+            return [segs[idx][1]], end0 - dur, float(dur), meta
+    else:
+        ss0 = max(0.0, off - lead)
+        if d0 >= dur and ss0 + dur <= d0:
+            return [segs[idx][1]], ss0, float(dur), meta
     # 跨段: 按整条事件该路的拼接时间轴算
     segs = [(s[0], s[1], d0 if i == idx else _clip_secs(s[1])) for i, s in enumerate(segs)]
     segs = [s for s in segs if s[2] > 0.5]          # 长度探不出来的坏文件剔除
