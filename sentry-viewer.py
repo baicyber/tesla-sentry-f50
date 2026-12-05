@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.58"
+APP_VERSION = "26.0.59"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -9783,15 +9783,19 @@ def _clip_secs(path):
     return v
 
 
-def _push_window(cat, name, dur=30, lead=None):
+_PUSH_TAIL_MAX = 5.0   # 触发点之后还能带出来的自然尾料上限 (实测按喇叭后车机只剩 0~5 秒素材)
+
+
+def _push_window(cat, name, dur=30, lead=None, tail=None):
     """挑出推送视频要用的源窗口, 两种事件两套规则:
     - 哨兵告警: 「触发点前 5 秒起, 向后连续 dur 秒」, 能看清人是怎么走过来的;
-    - 手动保存 (点图标 / 按喇叭): 「按键前的那 dur 秒」, 窗口终点正好落在按键时刻 ——
-      按键后车机基本就停录了 (实测只剩 0~5 秒), 往后截没有素材, 所以整窗向前回溯。
+    - 手动保存 (点图标 / 按喇叭): 「按键前的那 dur 秒」, 终点继续吃到按键之后的自然尾料
+      (实测 0~5 秒, 封顶 _PUSH_TAIL_MAX) —— 按键瞬间往往就是有人拉门/拍车, 只到按键那一刻
+      会把最关键的后半段动作剪掉, 所以成品是 dur + 尾料 (30~35 秒)。
     事件最后一段常常只有十几秒, 而触发点正好落在里面 —— 只截这一段, 视频就只剩十几秒
     (实测 21:53:16 的手动保存推出去只有 15s)。这里把同一路相邻片段按拼接时间轴接起来:
     素材不够时整窗向前回溯, 而不是把视频截短 (素材无论如何不足 dur 时才按实际长度出货)。
-    lead 为 None 时按事件类型自动取; 显式传值可覆盖。
+    lead 为 None 时按事件类型自动取; 显式传值可覆盖 (此时 tail 默认 0, 保持精确控制)。
     返回 (paths, ss, win, meta); paths 按时间正序, ss 是拼接轴上的起点, win 为可用时长。"""
     d = os.path.join(ARCHIVE, cat, name)
     meta = {}
@@ -9833,10 +9837,14 @@ def _push_window(cat, name, dur=30, lead=None):
     manual = cat == "SavedClips" and not str(meta.get("reason") or "").startswith("sentry_")
     if lead is None:
         # 手动保存: 「按键前的那 dur 秒」, 窗口终点落在按键时刻 —— 按键后车机基本就停录了
-        # (实测按键后只剩 0~5 秒), 往后截没有素材。哨兵告警: 触发点前 5 秒起向后截。
+        # (实测按键后只剩 0~5 秒)。哨兵告警: 触发点前 5 秒起向后截。
         lead = float(dur) if manual else 5.0
+        # 手动保存额外带出按键之后的尾料 (最多 5 秒), 成品 dur + 尾料; 哨兵不带。
+        if tail is None:
+            tail = _PUSH_TAIL_MAX if manual else 0.0
     else:
         lead = max(0.0, float(lead))
+    tail = max(0.0, float(tail or 0.0))
     idx, off = 0, 1.0
     if ts is not None:
         for i, s in enumerate(segs):
@@ -9846,10 +9854,11 @@ def _push_window(cat, name, dur=30, lead=None):
     # 常见情况: 触发段本身就够长, 单段即可 (不翻整条事件, 省掉十几次 ffprobe)
     d0 = _clip_secs(segs[idx][1])
     if manual:
-        # 按键两侧都要够: 起点落在段内, 且窗口终点 (按键后 dur-lead 秒) 不越过段尾;
-        # 任一侧不够就走跨段拼接 —— 后半程没有素材时整窗向前回溯补满 30 秒。
-        if off >= lead and off + (dur - lead) <= d0:
-            return [segs[idx][1]], off - lead, float(dur), meta
+        # 按键两侧都要够: 起点落在段内, 且窗口终点 (按键 + 尾料) 不越过段尾;
+        # 任一侧不够就走跨段拼接 —— 前半程没有素材时整窗向后再补, 尾料不足时按实际长度出货。
+        t = min(tail, max(0.0, d0 - off))
+        if off >= lead and off + t <= d0:
+            return [segs[idx][1]], off - lead, round(lead + t, 2), meta
     else:
         ss0 = max(0.0, off - lead)
         if d0 >= dur and ss0 + dur <= d0:
@@ -9860,12 +9869,15 @@ def _push_window(cat, name, dur=30, lead=None):
     if not segs:
         return None
     total = sum(s[2] for s in segs)
-    win = min(float(dur), total)
     axis, acc = 0.0, 0.0
     for st, _p, dd in segs:
         if ts is not None and st <= ts:
             axis = acc + max(0.0, min((ts - st).total_seconds(), dd))
         acc += dd
+    win = min(float(dur), total)
+    if manual and tail > 0:
+        # 尾料按拼接轴一直吃到最后一段的末尾, 但不超过 tail
+        win = min(lead + max(0.0, min(tail, total - axis)), total)
     start = min(max(0.0, axis - lead), max(0.0, total - win))
     parts, ss, acc = [], 0.0, 0.0
     for _st, p, dd in segs:
