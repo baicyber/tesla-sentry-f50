@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.52"
+APP_VERSION = "26.0.53"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4218,10 +4218,12 @@ async function readySource(file, quality, signal, openParts) {
   if (state === 'parts' && openParts && !signal.aborted) return openParts(seconds, quality, key || '');
   if (state === 'pending' || state === 'cooling') return null;
   if (state !== 'ready') throw Error('quality');
-  // 四宫格同播时不走整段文件: 浏览器会一口气把 3~4MB 拉完 (预加载策略), 公网 1Mbps
-  // 上等于独占带宽半分钟, 另外三路的首帧全被饿死 —— 实测四格起播从 1.7s 拖到 6.3s。
-  // 改成按需分片, 每秒只要自己那一小段, 四路才抢得公平。
-  if (camSel === 'all' && openParts && key) return openParts(seconds || 1, quality, key);
+  // 不走整段文件, 一律按需分片 (本机访问除外: 带宽充裕, 整段反而省事)。
+  // 原因: 整段 480p 是 3.6MB, 公网 1Mbps 要拉 33 秒; 而且播放器是从事件触发点
+  // (第 40 秒左右) 起播, 浏览器为了维持流畅会预读一大段, 首帧实测 2.9s 且之后
+  // 每几秒卡一次。分片每秒只有 76KB, 直接按 index 取需要的那一段, 首帧 1s 内,
+  // 而且下载永远追得上播放。四宫格也走这条路 (否则四路互相饿死)。
+  if (openParts && key && (camSel === 'all' || !localAddress)) return openParts(seconds || 1, quality, key);
   return file.url + '?q=' + quality + '&exact=1&watch=' + watchId;
 }
 
