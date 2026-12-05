@@ -13417,9 +13417,22 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _send(self, code, body, ctype="text/html; charset=utf-8", watch="", cache="", extra=None):
+        # JSON 接口按 Accept-Encoding 协商 gzip: /api/events 是 373KB, 前端每 10 秒轮询一次,
+        # 公网链路 800kbps 时每次要占满 3.7 秒带宽, 正好把同时播放的视频流卡住 ——
+        # 压缩后 36KB (9.7%), 轮询只占 0.36 秒, 播放不再被抢带宽。
+        coding = None
+        if len(body) >= 1024 and ("application/json" in ctype or "text/" in ctype):
+            coding = text_encoding(self.headers.get("Accept-Encoding"))
+            if coding == "gzip":
+                body = gzip.compress(body, compresslevel=6, mtime=0)
+            else:
+                coding = None
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        if coding:
+            self.send_header("Content-Encoding", coding)
+            self.send_header("Vary", "Accept-Encoding")
         # 页面/接口一律禁止缓存: 之前 HTML 没有任何缓存头, iOS Safari 会把旧页面留在内存里,
         # 升级后手机上仍然显示旧界面 (典型症状: 已经改了样式, 手机上还是老样子)
         if cache:
