@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.53"
+APP_VERSION = "26.0.54"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -3928,7 +3928,9 @@ function toggleLibrary(show) {
 
 function triggerCam(ev) {
   const md = ev && ev.meta;
-  return md && isSentryEv(md) ? CAM_IDX[md.camera] || '' : '';
+  // 手动保存同样带 camera (点图标存是 0 前视, 按喇叭看当时朝向), 跟飞书推送的
+  // 「触发镜头」保持一致; 以前只认哨兵事件, 手动保存一律落回前视。
+  return md ? (CAM_IDX[md.camera] || '') : '';
 }
 
 function showLibrary(ev) {
@@ -4087,10 +4089,19 @@ async function openPlayer(ev, live = false, camera = '', clipName = '') {
       const initial = curClips.find(c => c.event.name === (clipName || ev.name)) || curClips[0];
       const stamp = (ev.meta || {}).timestamp;
       const seconds = stamp && clipEpoch(String(stamp).replace('T', '_').slice(0, 19).replace(/:(\d\d)/g, '-$1')) / 1000;
-      const matches = seconds ? curClips.filter(c => seconds >= c.sourceStart && seconds < c.sourceStart + c.length) : [];
-      triggerSource = matches.length === 1 ? {key:matches[0].key, offset:seconds-matches[0].sourceStart} : null;
-      triggerTime = matches.length === 1 ? matches[0].start + seconds - matches[0].sourceStart : null;
-      const target = locateWall(triggerTime === null ? initial.start : triggerTime - 5);
+      // 片段时长是实测值 (55.8 之类), 与 event.json 的整秒 timestamp 差几百毫秒很正常:
+      // 例如 20-09-19 事件 timestamp=20:09:14, 最后一段 20:08:18 实测只有 55.8s, 刚好差 0.2s
+      // 就漏配。给 1 秒容差, 交界重叠时取靠后那段 (触发发生在后一段的开头)。
+      let matches = seconds ? curClips.filter(c => seconds >= c.sourceStart && seconds <= c.sourceStart + c.length + 1) : [];
+      if (matches.length > 1) matches = [matches[matches.length - 1]];
+      const hitOffset = matches.length === 1 ? Math.max(0, Math.min(seconds - matches[0].sourceStart, matches[0].length - 1)) : 0;
+      triggerSource = matches.length === 1 ? {key:matches[0].key, offset:hitOffset} : null;
+      triggerTime = matches.length === 1 ? matches[0].start + hitOffset : null;
+      // 手动保存 (点图标/按喇叭存下来) 的起播点跟飞书推送对齐: 推送视频是从触发的那一秒
+      // 开始截的 (_pick_clip 返回的 off), 而网页以前还要再往前 5 秒, 两边差 5 秒。
+      // 哨兵告警仍保留这 5 秒 —— 那是刻意留给"触发前发生了什么"的。
+      const manualSave = libraryCat === 'SavedClips' && !(ev.meta && String(ev.meta.reason || '').indexOf('sentry_') === 0);
+      const target = locateWall(triggerTime === null ? initial.start : triggerTime - (manualSave ? 0 : 5));
       const preferred = camera || triggerCam(ev);
       camSel = preferred === '__all' || preferred === 'all' ? 'all'
         : allCameras.includes(preferred) ? preferred : (curClips[target.ix].vids.find(v => v.cam === 'front') || curClips[target.ix].vids[0]).cam;
