@@ -11387,9 +11387,27 @@ _part_cleanup_at = 0
 _part_queue_changed = threading.Condition()
 _part_waiters = []
 _part_ready_changed = threading.Condition()
-_active_stream = None
+_active_stream = None          # 最近启动的一条流 (仅供日志/兼容)
+_active_streams = []           # 所有在跑的分片流: 多槽位下四路可以并行编码
+_part_slots_lock = threading.Lock()
+_part_running = 0              # 当前占用编码槽位的流数
 _BIG_CORE_ROTATIONS = ((4, 5, 6, 7), (5, 6, 7, 4), (6, 7, 4, 5), (7, 4, 5, 6))
 _BIG_CORE_ROTATIONS_2 = ((4, 5, 6, 7), (6, 7, 4, 5), (4, 6, 5, 7), (5, 7, 4, 6))
+
+
+_part_dbg_on = (os.environ.get("TSF_PART_DEBUG", "") not in ("", "0")
+                or os.path.exists("/tmp/tsf-part-debug"))
+
+
+def _part_dbg(msg):
+    """TSF_PART_DEBUG=1 时把分片链路各阶段时间戳写到 /tmp/tsf-parts.log (平时零开销)。"""
+    if not _part_dbg_on:
+        return
+    try:
+        with open("/tmp/tsf-parts.log", "a") as f:
+            f.write("%.3f %s\n" % (time.time(), msg))
+    except OSError:
+        pass
 
 
 def _preview_batch_size(quality, ahead, warm, startup_boost, cache_only=False):
@@ -11400,6 +11418,108 @@ def _preview_batch_size(quality, ahead, warm, startup_boost, cache_only=False):
     if not ahead or startup_boost:
         return 4
     return 6
+
+
+_slots_cache = {"at": 0.0, "val": 1}
+
+
+def preview_slots():
+    """分片编码可并行的槽位数。
+
+    软解 (ffmpeg) 仍按温控档位回到 1 路 —— 多路 ffmpeg 叠加会把内核拖进 lockup 重启。
+    硬解 (vpu_transcode) 实测: 4 路并发首段 0.5~0.7s, 总吞吐 7.6 段/s 与单路相同,
+    温度只到 50°C, 因此按温控档位放开 2~4 路, 四宫格不必再一路一路排队。
+    可用 TSF_PREVIEW_SLOTS 强制指定 (1 = 回到旧行为)。
+    """
+    now = time.monotonic()
+    if now - _slots_cache["at"] < 1.0:
+        return _slots_cache["val"]
+    val = _preview_slots_uncached()
+    _slots_cache.update({"at": now, "val": val})
+    return val
+
+
+def _preview_slots_uncached():
+    override = os.environ.get("TSF_PREVIEW_SLOTS", "")
+    if override.isdigit():
+        want = int(override)
+        if want <= 1:
+            return 1 if preview_cores() else 0
+        return want if preview_cores() else 0
+    tier = preview_cores()
+    if tier <= 0:
+        return 0
+    if not vpu_state()["ok"]:
+        return 1
+    if tier < 3:
+        return 2
+    if not preview_memory_available():
+        return 1
+    avail = 0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1])
+                    break
+    except (OSError, ValueError):
+        avail = 0
+    if avail >= 320000:
+        return 4
+    return 2
+
+
+def _admit_slot(ticket, slots):
+    """槽位准入: slots==1 时严格队首; 多槽位时按 (片段, 封装) 分组, 每组只进一个 ——
+    四路各自的首帧能同时开工, 同一路的重复请求也不会白占第二个槽。
+    注意: 正在跑的请求仍然留在 _part_waiters 里等数据, 所以「前面有几组」已经包含了
+    正在占用槽位的那几路, 直接和 slots 比, 不能再减 _part_running。"""
+    with _part_queue_changed:
+        if _part_running >= slots:
+            return False
+        if slots <= 1:
+            return bool(_part_waiters) and _part_waiters[0] == ticket
+        qt = (ticket[2], ticket[3])
+        groups = []
+        for queued in _part_waiters:
+            if queued == ticket:
+                return len(groups) < slots
+            q = (queued[2], queued[3])
+            if q == qt:
+                return False
+            if q not in groups:
+                groups.append(q)
+        return False
+
+
+def _take_part_slot(slots):
+    """占用一个编码槽; 第一个槽同时持有 Q_SEM, 保证转码类作业总数不失控。"""
+    global _part_running
+    with _part_slots_lock:
+        if _part_running >= slots:
+            return 0
+        first = _part_running == 0
+        _part_running += 1
+    if first and not Q_SEM.acquire(timeout=.6):
+        with _part_slots_lock:
+            _part_running = max(0, _part_running - 1)
+        return 0
+    return slots
+
+
+def _release_part_slot():
+    global _part_running
+    release_sem = False
+    with _part_slots_lock:
+        _part_running = max(0, _part_running - 1)
+        release_sem = _part_running == 0
+    if release_sem:
+        try:
+            Q_SEM.release()
+        except ValueError:
+            pass
+    with _part_queue_changed:
+        _part_queue_changed.notify_all()
 
 
 def _vpu_sweep(root_dir):
@@ -11450,6 +11570,50 @@ def _mux_ts(part_mp4, out, start_seconds):
     return False
 
 
+def _fmp4_segment_complete(path):
+    """裸 fMP4 分片 (moof+mdat) 是否已经写完整。
+
+    vpu_transcode 是流式落盘的, 以前只能靠「下一段出现」判定上一段写完, 等于每段白等
+    一个段的编码时间 (四路并发时约 0.4s, 首帧全耗在这)。这里直接走一遍 box 头: 每个
+    box 长度都落在文件内、末尾正好对齐、且 moof/mdat 齐全, 就说明这一段已经封口。
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return False
+    if size < 16:
+        return False
+    pos, seen_moof, seen_mdat = 0, False, False
+    try:
+        with open(path, "rb") as f:
+            while pos + 8 <= size:
+                f.seek(pos)
+                head = f.read(8)
+                if len(head) < 8:
+                    return False
+                length = int.from_bytes(head[:4], "big")
+                kind = head[4:8]
+                header = 8
+                if length == 1:
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        return False
+                    length = int.from_bytes(ext, "big")
+                    header = 16
+                elif length == 0:
+                    length = size - pos
+                if length < header or pos + length > size:
+                    return False
+                if kind == b"moof":
+                    seen_moof = True
+                elif kind == b"mdat":
+                    seen_mdat = True
+                pos += length
+            return pos == size and seen_moof and seen_mdat
+    except OSError:
+        return False
+
+
 def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, preferred, fast_hd,
                              startup_boost=False, transport="mp4"):
     """VPU 硬解 + 硬编 出这一批分片; 一个字节都没出来就返回 False, 让调用方回退 ffmpeg。"""
@@ -11488,10 +11652,14 @@ def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, prefe
             part = index + step
             if part in published:
                 continue
-            if not finished and not os.path.exists(os.path.join(host_dir, "s_%d.mp4" % (step + 1))):
-                break
+            src = os.path.join(host_dir, "s_%d.mp4" % step)
+            if not finished:
+                # 下一段出现 或 这一段自身结构已经封口, 都算写完; 后者能让首帧少等一个段。
+                if not os.path.exists(os.path.join(host_dir, "s_%d.mp4" % (step + 1))) \
+                        and not _fmp4_segment_complete(src):
+                    break
             try:
-                with open(os.path.join(host_dir, "s_%d.mp4" % step), "rb") as f:
+                with open(src, "rb") as f:
                     seg = f.read()
             except OSError:
                 break
@@ -11537,10 +11705,12 @@ def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, prefe
             published.append(part)
             moved = True
         if moved:
+            _part_dbg("pub %s n=%d" % (os.path.basename(fp), len(published)))
             with _part_ready_changed:
                 _part_ready_changed.notify_all()
 
     complete = False
+    _part_dbg("hw-spawn %s p%d count=%d" % (os.path.basename(fp), index, count))
     try:
         complete = run_variant(["sh", "-c", _vpu_script(fp, VPU_TMP + "/" + tag, args)], connected,
                                preferred=preferred, hd_preview=fast_hd, startup_boost=fast_hd and startup_boost,
@@ -11562,7 +11732,7 @@ def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, prefe
 
 
 def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead, connected, warm=False,
-                          startup_boost=False, cache_only=False):
+                          startup_boost=False, cache_only=False, max_parts=None):
     seconds = PREVIEW_PART_SECONDS
     end = max(1, math.ceil((duration - .08) / seconds))
     fast_hd = quality == '720p'
@@ -11581,12 +11751,20 @@ def _encode_preview_parts(fp, quality, prefix, index, duration, transport, ahead
     rot_pool = _BIG_CORE_ROTATIONS if cores >= 3 else _BIG_CORE_ROTATIONS_2
     preferred = rot_pool[(index + camera_index) % len(rot_pool)]
     if not _hw_blocked(fp):
-        try:
-            if _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, preferred,
-                                        fast_hd, startup_boost, transport):
-                return
-        except Exception:
-            _hw_failed(fp)
+        # 多槽位模式下这一批多给几段 (最多 8 段): 一趟顺序解的吞吐比反复 seek 高,
+        # 又不至于像整段转完那样让后面的拖动干等顺序出段。软解回退仍按 batch_size 走。
+        hw_count = min(int(max_parts), end - index) if max_parts else count
+        for step in range(count, hw_count):
+            if os.path.isfile("%s%d.%s" % (prefix, index + step, transport)):
+                hw_count = step
+                break
+        if hw_count > 0:
+            try:
+                if _encode_preview_parts_hw(fp, quality, prefix, index, hw_count, connected, preferred,
+                                            fast_hd, startup_boost, transport):
+                    return
+            except Exception:
+                _hw_failed(fp)
     length = duration - index * seconds if index + count == end else count * seconds
     width, height, bitrate = RES_SCALE[quality]
     level = "3.1" if quality == "720p" else "3.0"
@@ -11697,6 +11875,7 @@ def preview_part(fp, quality, index, duration, transport, ahead, connected, warm
     data = cached()
     if data:
         return data
+    _part_dbg("req %s p%d %s" % (os.path.basename(fp), index, transport))
     deadline = time.monotonic() + 24
     priority = 3 if cache_only else (0 if not ahead else (1 if prime else 2))
     lead_rank = max(0, min(999, int(lead_ds))) if not cache_only else 999
@@ -11724,7 +11903,12 @@ def preview_part(fp, quality, index, duration, transport, ahead, connected, warm
             return bool(_part_waiters) and _part_waiters[0] == ticket
 
     def still_needed():
-        return connected() and time.monotonic() < deadline and first_in_queue()
+        if not connected() or time.monotonic() >= deadline:
+            return False
+        # 多槽位: 四路各自在自己的槽里跑, 不要求自己是队伍最前面那一个。
+        if preview_slots() > 1:
+            return True
+        return first_in_queue()
 
     USER_TRANS[0] += 1
     try:
@@ -11734,36 +11918,46 @@ def preview_part(fp, quality, index, duration, transport, ahead, connected, warm
                 return data
             # Piggyback on an active stream encoding our exact target part instead of preempting it.
             with _part_ready_changed:
-                stream = _active_stream
-                if not cache_only and _stream_covers(stream, prefix, transport, index, priority):
+                stream = next((s for s in _active_streams
+                               if not cache_only and _stream_covers(s, prefix, transport, index, priority)), None)
+                if stream is not None:
                     if priority < stream["priority"]:
                         stream["priority"] = priority
                     _part_ready_changed.wait(0.05)
                     continue
-            with _part_queue_changed:
-                if not _part_waiters or _part_waiters[0] != ticket:
-                    _part_queue_changed.wait(.05)
-                    continue
-            if not preview_cores() or not preview_memory_available():
+            slots = preview_slots()
+            if not slots:
                 time.sleep(.15)
                 continue
-            if not Q_SEM.acquire(timeout=.05):
+            if not _admit_slot(ticket, slots):
+                with _part_queue_changed:
+                    _part_queue_changed.wait(.05)
                 continue
-            if not first_in_queue():
-                Q_SEM.release()
+            if not _take_part_slot(slots):
                 continue
+            _part_dbg("slot %s p%d slots=%d running=%d" % (os.path.basename(fp), index, slots, _part_running))
             data = cached()
             if data:
-                Q_SEM.release()
+                _release_part_slot()
                 return data
             total_parts = max(1, math.ceil((duration - .08) / PREVIEW_PART_SECONDS))
-            batch_end = min(total_parts, index + _preview_batch_size(
-                quality, ahead or prime or cache_only, warm, prime, cache_only=cache_only))
+            long_batch = slots > 1 and vpu_state()["ok"] and not warm and not cache_only
+            if long_batch:
+                # 多槽位下每路多备一点缓冲 (8 段), 顺序播放不用每 6 秒重启一次解码器;
+                # 但仍保持「短批次」: 整段一次转完会让后面的 seek 干等顺序出段 (实测拖到 8.6s),
+                # 拖动时应直接砍掉旧批次、在新位置重新起一段。
+                batch_end = min(total_parts, index + max(8, _preview_batch_size(
+                    quality, True, warm, prime, cache_only=cache_only)))
+            else:
+                batch_end = min(total_parts, index + _preview_batch_size(
+                    quality, ahead or prime or cache_only, warm, prime, cache_only=cache_only))
             stream = {
                 "prefix": prefix, "transport": transport, "start": index, "end": batch_end,
                 "priority": priority, "done": False, "cancelled": False, "yielded": False,
+                "hw": long_batch,
             }
             with _part_ready_changed:
+                _active_streams.append(stream)
                 _active_stream = stream
 
             def stream_still_needed():
@@ -11779,16 +11973,38 @@ def preview_part(fp, quality, index, duration, transport, ahead, connected, warm
                     if not _part_waiters:
                         return True
                     head = _part_waiters[0]
-                if head[2] == prefix and head[3] == transport and index < head[4] < stream["end"]:
-                    return True
-                # Preempt an already-delivering stream only for first-frame seeks (priority == 0)
-                # or strictly higher-priority requests (e.g., low-water prime preempting ordinary read-ahead).
-                # Same-or-lower priority peers let the current 4-6s streaming batch complete so four cameras
-                # amortize FFmpeg startup cost and build real buffer ahead of the playhead.
-                if head[0] >= 1 and head[0] >= stream["priority"]:
-                    return True
-                stream["cancelled"] = True
-                return False
+                    # 队伍里任何一条「同一路但换了位置」的请求都算 seek —— 不能只看队首,
+                    # 否则队首是别的镜头时, 这一路的旧批次会一直跑到批次尾, 白占槽位。
+                    seek_own = [q for q in _part_waiters
+                                if q[2] == prefix and q[3] == transport and q[4] != stream["start"]
+                                and q[0] <= stream["priority"]]
+                if seek_own:
+                    stream["cancelled"] = True
+                    return False
+                nj = preview_slots()
+                same_clip = (head[2] == prefix and head[3] == transport)
+                if same_clip:
+                    if head[4] == stream["start"]:
+                        return True
+                    if index < head[4] < stream["end"] and head[0] >= stream["priority"]:
+                        return True
+                    if head[0] <= stream["priority"]:
+                        # 同一路换 seek: 让老批次停下, 否则两路同时转同一片段互相拖慢,
+                        # 往后拖的请求还得等整段跑完才能出画。
+                        stream["cancelled"] = True
+                        return False
+                if nj <= 1:
+                    # Preempt an already-delivering stream only for first-frame seeks (priority == 0)
+                    # or strictly higher-priority requests (e.g., low-water prime preempting ordinary read-ahead).
+                    if head[0] >= 1 and head[0] >= stream["priority"]:
+                        return True
+                    stream["cancelled"] = True
+                    return False
+                # 多槽位: 只有槽位真占满时, 首帧 seek 才让后段预读让位; 另一路相机的首帧互不打断。
+                if head[0] == 0 and stream["priority"] >= 2 and _part_running >= nj:
+                    stream["cancelled"] = True
+                    return False
+                return True
 
             USER_TRANS[0] += 1
 
@@ -11803,16 +12019,18 @@ def preview_part(fp, quality, index, duration, transport, ahead, connected, warm
                     else:
                         encode_fn(fp, quality, prefix, index, duration, transport,
                                   ahead or prime or cache_only, stream_still_needed, warm,
-                                  startup_boost=prime)
+                                  startup_boost=prime,
+                                  max_parts=(batch_end - index) if long_batch else None)
                 except Exception:
                     pass
                 finally:
                     with _part_ready_changed:
                         stream["done"] = True
-                        if _active_stream is stream:
-                            _active_stream = None
+                        if stream in _active_streams:
+                            _active_streams.remove(stream)
+                        _active_stream = _active_streams[-1] if _active_streams else None
                         _part_ready_changed.notify_all()
-                    Q_SEM.release()
+                    _release_part_slot()
                     USER_TRANS[0] = max(0, USER_TRANS[0] - 1)
                     with _part_queue_changed:
                         _part_queue_changed.notify_all()
@@ -11822,6 +12040,7 @@ def preview_part(fp, quality, index, duration, transport, ahead, connected, warm
                 if not cache_only:
                     data = cached()
                     if data:
+                        _part_dbg("hit %s p%d" % (os.path.basename(fp), index))
                         leave_queue()
                         with _part_ready_changed:
                             stream["yielded"] = True
