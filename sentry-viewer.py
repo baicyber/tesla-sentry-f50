@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.50"
+APP_VERSION = "26.0.52"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -3430,6 +3430,10 @@ async function refreshLive() {
   }
   // 实时预览单独检查 RecentClips，避免全量归档请求与视频争用连接。
   if (!refreshEvents || liveMode || libraryLoadPending) return;
+  // 播放器打开时不拉全量列表: 就算 gzip 后 36KB, 公网 1Mbps 也要占掉 0.3 秒带宽,
+  // 正好卡在当前这一秒的分片上。退出播放器后下一轮 (≤10s) 自然补上。
+  const playerEl = document.getElementById('player');
+  if (playerEl && playerEl.classList.contains('open')) return;
   // 事件有变化时无缝重绘 (不打断播放器)
   try {
     const response = await fetch('/api/events');
@@ -4135,7 +4139,9 @@ const hlsPreview = document.createElement('video').canPlayType('application/vnd.
 // 设备侧能不能硬解 (VPU) 由服务端渲染时决定: 硬解出的是 H.264 Main@4.1, 软解是 Baseline,
 // MSE 的 codec 声明必须跟实际码流一致, 否则 Safari 会直接拒绝 append。
 const HW_DEC = '__DEC_MODE__' === 'hw';
-const PREVIEW_START_SECONDS = 1.5;
+// 起播门槛: 1 个 1 秒分片就够开画。以前要 1.5 秒 (两个分片) 才允许出声,
+// 公网 1Mbps 下等于把起播时间硬生生拉长一倍 —— 第二段还在路上, 第一段其实已经能播了。
+const PREVIEW_START_SECONDS = 0.95;
 const PREVIEW_HD_START_SECONDS = 2;
 const PREVIEW_HD_RECOVERY_SECONDS = 2;
 const PREVIEW_HD_READ_AHEAD_SECONDS = 18;
@@ -4148,9 +4154,19 @@ function supportsPreviewMse(quality) {
     (typeof MediaSource !== 'undefined' ? MediaSource : (typeof ManagedMediaSource !== 'undefined' ? ManagedMediaSource : null));
   return !!(Ctor && typeof Ctor.isTypeSupported === 'function' && Ctor.isTypeSupported(previewMime(quality)));
 }
+// 实际拉流的画质。四宫格时走服务端的省流档 360p_lo (480x360@160kbps/15fps):
+// 四路 480p 每秒要 ~300KB, 而公网 4G+frp 链路实测只有 ~113KB/s (1Mbps),
+// 起播光首段就要 600KB = 5.4 秒, 物理上快不了 (实测四格起播 6.3s)。
+// 换成省流档后四路每秒 ~105KB, 起播 1.3s; 格子只有 1/4 屏, 这点画质差看不出来。
+// 单路播放不受影响, 照样用用户自己选的那个清晰度。
+function playQuality() {
+  if (camSel === 'all' && curQ !== 'orig') return '360p_lo';
+  return curQ;
+}
 function usesPreviewParts(file) {
-  return curQ !== 'orig' && videoDuration(file) &&
-    (hlsPreview || supportsPreviewMse(curQ));
+  const q = playQuality();
+  return q !== 'orig' && videoDuration(file) &&
+    (hlsPreview || supportsPreviewMse(q));
 }
 
 function hasPreviewLead(video, at = video.currentTime) {
@@ -4162,7 +4178,7 @@ function hasPreviewLead(video, at = video.currentTime) {
 }
 
 function previewLeadForQuality() {
-  return curQ === '720p' ? PREVIEW_HD_START_SECONDS : PREVIEW_START_SECONDS;
+  return playQuality() === '720p' ? PREVIEW_HD_START_SECONDS : PREVIEW_START_SECONDS;
 }
 
 function previewReadyToPlay(video) {
@@ -4202,6 +4218,10 @@ async function readySource(file, quality, signal, openParts) {
   if (state === 'parts' && openParts && !signal.aborted) return openParts(seconds, quality, key || '');
   if (state === 'pending' || state === 'cooling') return null;
   if (state !== 'ready') throw Error('quality');
+  // 四宫格同播时不走整段文件: 浏览器会一口气把 3~4MB 拉完 (预加载策略), 公网 1Mbps
+  // 上等于独占带宽半分钟, 另外三路的首帧全被饿死 —— 实测四格起播从 1.7s 拖到 6.3s。
+  // 改成按需分片, 每秒只要自己那一小段, 四路才抢得公平。
+  if (camSel === 'all' && openParts && key) return openParts(seconds || 1, quality, key);
   return file.url + '?q=' + quality + '&exact=1&watch=' + watchId;
 }
 
@@ -4597,10 +4617,10 @@ async function prepareNext() {
     return;
   }
   const remaining = currentClip().length - clipOffset;
-  if (remaining >= Math.max(curQ === 'orig' ? 15 : 20, baseRate * 6)) return;
-  const slot = {file: files[0], video: null, videos: new Map(), quality: curQ, nextKey: next.key, done: false};
+  if (remaining >= Math.max(playQuality() === 'orig' ? 15 : 20, baseRate * 6)) return;
+  const slot = {file: files[0], video: null, videos: new Map(), quality: playQuality(), nextKey: next.key, done: false};
   prefetch = slot;
-  if (curQ !== 'orig') updateDemand(files[0]);
+  if (playQuality() !== 'orig') updateDemand(files[0]);
   try {
     for (const file of files) {
       if (slot !== prefetch || !wantedPlay) return;
@@ -4626,7 +4646,7 @@ async function prepareNextParts(next, files) {
   const videos = activeVideos();
   if (!videos.some(v => !v.paused && v.readyState >= 3)) return;
   const currentFiles = curVids().filter(v => (camSel === 'all' || v.cam === camSel) && usesPreviewParts(v));
-  const quality = curQ, controller = new AbortController();
+  const quality = playQuality(), controller = new AbortController();
   const slot = {controller, quality, nextKey: next.key, nextPaths: files.map(v => v.url).join(), done: false};
   prefetch = slot;
   try {
@@ -4661,7 +4681,11 @@ async function cachePreviewFiles(files, slot, offset, nextClip) {
     const end = Math.max(1, Math.ceil((file.duration - .08) / source.seconds));
     const start = Math.min(end, Math.max(1, Math.ceil(previewLeadForQuality() * baseRate / source.seconds)));
     const index = Math.floor(offset / source.seconds);
-    jobs.push({file, end, start, index, seconds: source.seconds, key: source.key || ''});
+    // 下一段只攒「起播 + 6 秒余量」。整段 (60 段/路, 四路 240 段) 提前转完会把 VPU 槽位
+    // 占满几十秒, 用户正在看的那几段反而排在预热后面干等 —— 公网 1Mbps 下表现就是
+    // 「点进去很久才出画、播放中一直顿」。真正切到下一段时按需补, 顺序解一段也不慢。
+    const hardEnd = nextClip ? Math.min(end, start + 6) : end;
+    jobs.push({file, end: hardEnd, start, index, seconds: source.seconds, key: source.key || ''});
   }
   // 先给下一段的每路攒够起播缓存，再轮流补到片尾。
   for (const limit of (nextClip ? ['start', 'end'] : ['end'])) {
@@ -4748,7 +4772,7 @@ function tryPlay(v, synchronized = false) {
       return;
     }
     delete v.dataset.startBuffer;
-    if (curQ === '720p') v.dataset.previewLead = String(PREVIEW_HD_RECOVERY_SECONDS);
+    if (playQuality() === '720p') v.dataset.previewLead = String(PREVIEW_HD_RECOVERY_SECONDS);
   }
   const play = v.play();
   if (play) play.catch(e => {
@@ -4798,7 +4822,7 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
   const v = reused || prepared || makeVideo();
   v.dataset.cam = cam;
   v.dataset.fileUrl = file.url;
-  v.dataset.quality = curQ;
+  v.dataset.quality = playQuality();
   if (seekStartup) v.dataset.previewLead = String(previewLeadForQuality());
   if (!reused) {
     v.dataset.seekTarget = String(offset);
@@ -4875,11 +4899,11 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
     updateBufferedTimeline();
     status.classList.remove('buffering');
     status.hidden = false;
-    status.textContent = curQ === 'orig' ? '画面加载失败' : curQ + ' 暂不可用';
+    status.textContent = playQuality() === 'orig' ? '画面加载失败' : t('画面暂不可用');
     const retry = document.createElement('button'); retry.textContent = '重试';
     retry.onclick = e => { e.stopPropagation(); retryCamera(cam); };
     status.append(retry);
-    if (curQ !== 'orig') {
+    if (playQuality() !== 'orig') {
       const original = document.createElement('button'); original.textContent = '播放原画';
       original.onclick = e => { e.stopPropagation(); setQuality('orig'); };
       status.append(original);
@@ -4895,14 +4919,14 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
   } else if (prepared) {
     if (v.readyState >= 1) { v.removeEventListener('loadedmetadata', position); position(); }
     status.hidden = v.readyState >= 2;
-  } else if (curQ === 'orig') {
+  } else if (playQuality() === 'orig') {
     v.src = file.url + '?watch=' + watchId;
   } else {
     const streamFailed = () => { if (v._onStreamFail) v._onStreamFail(); };
     const resolve = async () => {
       try {
         const openParts = usesPreviewParts(file) ? (seconds, quality, key) => previewStream(v, file, seconds, quality, signal, streamFailed, key) : null;
-        const url = await readySource(file, curQ, signal, openParts);
+        const url = await readySource(file, playQuality(), signal, openParts);
         if (signal.aborted) return;
         if (url) v.src = url;
         else setTimeout(() => { if (!signal.aborted) resolve(); }, 1500);
@@ -4939,13 +4963,13 @@ function showClip(ix, offset, continuous = false, seekStartup = false, reuseExis
     let reused = null;
     if (reuseExisting && ix === previousIx && file && last && !last.error && !last.dataset.loadFailed &&
         !last.dataset.positioning && last.readyState >= 1 &&
-        last.dataset.fileUrl === file.url && last.dataset.quality === curQ &&
+        last.dataset.fileUrl === file.url && last.dataset.quality === playQuality() &&
         (!file.duration || offset < file.duration)) {
       reused = last;
       reusedVideos.add(last);
     }
     let prepared = null;
-    if (!reused && file && prefetch?.quality === curQ) {
+    if (!reused && file && prefetch?.quality === playQuality()) {
       if (prefetch.videos?.has(file.url)) {
         prepared = prefetch.videos.get(file.url);
         prefetch.videos.delete(file.url);
@@ -5472,7 +5496,7 @@ function updateDemand(nextFile) {
   if (!cur) return;
   const files = curVids().filter(v => camSel === 'all' || v.cam === camSel);
   if (nextFile) files.push(nextFile);
-  activeDemand = {client:demandClient, rev:++demandRevision, q:curQ, paths:curQ === 'orig' ? [] : files.filter(v => !usesPreviewParts(v)).map(v => v.url)};
+  activeDemand = {client:demandClient, rev:++demandRevision, q:playQuality(), paths:playQuality() === 'orig' ? [] : files.filter(v => !usesPreviewParts(v)).map(v => v.url)};
   postDemand(activeDemand);
   clearInterval(demandTimer);
   demandTimer = setInterval(() => { if (activeDemand) postDemand(activeDemand); }, 7000);
@@ -8868,7 +8892,15 @@ def thumb_file(fp, ss_t=1.0):
 # ---------- 在线清晰度: 按需转码 + eMMC 缓存 (设备端单任务串行, 防止重转码打崩内核) ----------
 # 源 1280x960 (4:3); 用固定目标码率: 公网 5G 上行只有 ~120KB/s, CRF 模式码率不可控会传不完
 # 8 核 T760 实测: -threads 8 + superfast 比 2 线程快一倍 (20s->10s/分钟片段), 内存峰值充足 (720p 后仍余 ~980MB)
-RES_SCALE = {"360p": (480, 360, 320), "480p": (640, 480, 500), "720p": (960, 720, 900)}  # 宽,高,kbps
+RES_SCALE = {"360p": (480, 360, 320), "480p": (640, 480, 500), "720p": (960, 720, 900),
+             # 四宫格专用省流档 (不进 UI, 前端 camSel=all 时自动用): 公网 4G/frp 实测
+             # 只有 ~113KB/s, 四路 320kbps 合计 160KB/s 追不上播放进度, 会越播越落后。
+             # 200kbps × 4 = 100KB/s 才留得下余量; 格子只有 1/4 屏, 480x360 够用。
+             "360p_lo": (480, 360, 160)}  # 宽,高,kbps
+# 省流档顺带降帧率: 哨兵画面大多静态, 15fps 在同样码率下每帧分到更多比特,
+# 观感比 24fps 同码率更实; 真正决定每秒字节数的是 --bitrate (实测 VPU 实际输出
+# 比设定值高约 25%: 500kbps 档跑出 79KB/s), 所以这一档按 160kbps 设定。
+RES_FPS = {"360p_lo": 15}
 # 转码线程: Q_SEM=1 只有一个任务在跑, 4 线程能把这一个任务压满, 首帧等待比 2 线程短近一半。
 # 早先改成 2 线程是为了给「多任务并发」留核, 现在串行了就该把核用回来。内存紧可调 TSF_TR_THREADS。
 TR_THREADS = max(1, min(8, int(os.environ.get("TSF_TR_THREADS", "4"))))
@@ -11630,10 +11662,10 @@ def _encode_preview_parts_hw(fp, quality, prefix, index, count, connected, prefe
     except OSError:
         return False
     args = ("--format hls --codec h264 --ss %.3f --dur %.3f --start-index 0 --seg-sec %d "
-            "--max-segs %d --width %d --height %d --fps 24 --bitrate %d --gop-sec 2.0 "
+            "--max-segs %d --width %d --height %d --fps %d --bitrate %d --gop-sec 2.0 "
             "--init-name init.mp4 --seg-prefix s_ --seg-ext .mp4 --tfdt-mode rel") % (
                 index * seconds, count * seconds + .15, seconds, count,
-                width, height, bitrate * 1000)
+                width, height, RES_FPS.get(quality, 24), bitrate * 1000)
     published = []
 
     def publish(finished=False):
@@ -12178,8 +12210,13 @@ def _prewarm_targets(cat, name):
         return [fp]
     gkeys = sorted(by_group)
     gi = gkeys.index(k)
-    # 顺序 = 观看概率: 触发段 → 下一段 (播放向前推进) → 上一段
+    # 顺序 = 观看概率: 触发段 → 下一段 (播放向前推进) → 上一段 → 事件最早一段
+    # 最后这一个是给「从列表点进来」的场景: 播放器默认定位到 curClips[0] (最早那段),
+    # 不预热它的话首播永远走 1 秒分片, 预热再多触发段也白费。
     order = [k] + gkeys[gi + 1:gi + 2] + (gkeys[gi - 1:gi] if gi > 0 else [])
+    first = gkeys[0]
+    if first not in order:
+        order.append(first)
     return [os.path.join(d, by_group[g]) for g in order if g in by_group]
 
 
@@ -13371,10 +13408,27 @@ def text_encoding(header):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 持久连接: 480p 分片只有 60~80KB, 公网 (frp/4G) RTT 200ms 以上时,
+    # 每段新建 TCP 握手就白等 0.24s —— 一秒一段等于每段慢掉三分之一。
+    # 改成 HTTP/1.1 让浏览器复用同一条连接串起连续分片。
+    protocol_version = "HTTP/1.1"
     timeout = SOCK_TIMEOUT   # 慢连接/半包请求超时断开, 避免长期占用线程
 
     def log_message(self, fmt, *args):
         pass
+
+    def end_headers(self):
+        """HTTP/1.1 兜底: 没有 Content-Length 也没有分块编码的响应 (204/304/SSE/HEAD)
+        必须显式关连接, 否则浏览器会把这条连接留着等下一个响应, 后续请求全部排队卡死。"""
+        try:
+            head = b"".join(getattr(self, "_headers_buffer", []) or [])
+        except Exception:
+            head = b""
+        if (b"Content-Length:" not in head and b"Transfer-Encoding:" not in head
+                and b"Connection: close" not in head):
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        BaseHTTPRequestHandler.end_headers(self)
 
     def _playback_preview(self, path, path_key=None, path_part=None, path_transport=None):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -13461,6 +13515,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Preview-Next-Part", str(data))
+            # 显式长度 0: 预热一次要在浏览器里串几十个请求, 没有长度就只能每请求重开 TCP,
+            # 公网 RTT 200ms 时这些握手会把四个播放连接挤干。
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         # 分片摆放偏移: 硬解分片自带片内绝对时间戳 (每段真实跨度 0.95~1.05s 不等),
@@ -14033,7 +14090,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"state": "parts", "seconds": PREVIEW_PART_SECONDS,
                             "key": preview_key(fp, quality)})
             else:
-                self._json({"state": state})
+                # ready 也带上分片 key: 四宫格同播时前端会主动放弃整段文件改走分片
+                # (整段等于让浏览器一次性拉 3~4MB, 1Mbps 公网上把另外三路的首帧全饿死)。
+                self._json({"state": state, "seconds": PREVIEW_PART_SECONDS,
+                            "key": preview_key(fp, quality)})
         elif path == "/api/events":
             self._json(list_events(trips=True))
         elif path == "/api/live/ready":
