@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.56"
+APP_VERSION = "26.0.58"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4097,10 +4097,13 @@ async function openPlayer(ev, live = false, camera = '', clipName = '') {
       const hitOffset = matches.length === 1 ? Math.max(0, Math.min(seconds - matches[0].sourceStart, matches[0].length - 1)) : 0;
       triggerSource = matches.length === 1 ? {key:matches[0].key, offset:hitOffset} : null;
       triggerTime = matches.length === 1 ? matches[0].start + hitOffset : null;
-      // 起播点和飞书推送视频对齐, 都取「触发点前 5 秒」(_push_window/_make_push_video 的 lead):
-      // 手动保存和哨兵告警一样, 这 5 秒是留给"看触发前发生了什么"的, 两边起点必须一致,
-      // 否则手机上斜着看网页和飞书会对不上同一帧。
-      const target = locateWall(triggerTime === null ? initial.start : triggerTime - 5);
+      // 起播点和飞书推送视频对齐, 两边起点必须一致 (否则手机上斜着看网页和飞书会对不上
+      // 同一帧): 手动保存从「按键前 30 秒」开始播 (推送窗口就是按键前 30 秒), 哨兵告警
+      // 仍取触发前 5 秒。
+      const manualSave = libraryCat === 'SavedClips' &&
+        !(String((ev.meta || {}).reason || '').indexOf('sentry_') === 0);
+      const lead = manualSave ? 30 : 5;
+      const target = locateWall(triggerTime === null ? initial.start : triggerTime - lead);
       const preferred = camera || triggerCam(ev);
       camSel = preferred === '__all' || preferred === 'all' ? 'all'
         : allCameras.includes(preferred) ? preferred : (curClips[target.ix].vids.find(v => v.cam === 'front') || curClips[target.ix].vids[0]).cam;
@@ -9783,12 +9786,11 @@ def _clip_secs(path):
 def _push_window(cat, name, dur=30, lead=None):
     """挑出推送视频要用的源窗口, 两种事件两套规则:
     - 哨兵告警: 「触发点前 5 秒起, 向后连续 dur 秒」, 能看清人是怎么走过来的;
-    - 手动保存 (点图标 / 按喇叭): 「按下按钮前的那 dur 秒」, 窗口终点正好落在触发时刻,
-      整窗向前回溯 —— 保存时刻之后车机就停录了, 往后截没有素材。
-    车机录到「保存那一刻 / 事件结束」就停, 事件最后一段常常只有十几秒, 而触发点正好
-    落在里面 —— 只截这一段, 视频就只剩十几秒 (实测 21:53:16 的手动保存推出去只有 15s)。
-    这里把同一路相邻片段按拼接时间轴接起来: 素材不够时整窗向前回溯, 而不是把视频截短
-    (素材无论如何不足 dur 时才按实际长度出货)。
+    - 手动保存 (点图标 / 按喇叭): 「按键前的那 dur 秒」, 窗口终点正好落在按键时刻 ——
+      按键后车机基本就停录了 (实测只剩 0~5 秒), 往后截没有素材, 所以整窗向前回溯。
+    事件最后一段常常只有十几秒, 而触发点正好落在里面 —— 只截这一段, 视频就只剩十几秒
+    (实测 21:53:16 的手动保存推出去只有 15s)。这里把同一路相邻片段按拼接时间轴接起来:
+    素材不够时整窗向前回溯, 而不是把视频截短 (素材无论如何不足 dur 时才按实际长度出货)。
     lead 为 None 时按事件类型自动取; 显式传值可覆盖。
     返回 (paths, ss, win, meta); paths 按时间正序, ss 是拼接轴上的起点, win 为可用时长。"""
     d = os.path.join(ARCHIVE, cat, name)
@@ -9830,6 +9832,8 @@ def _push_window(cat, name, dur=30, lead=None):
     # 手动保存的判定与前端一致: SavedClips 且 reason 不以 sentry_ 开头。
     manual = cat == "SavedClips" and not str(meta.get("reason") or "").startswith("sentry_")
     if lead is None:
+        # 手动保存: 「按键前的那 dur 秒」, 窗口终点落在按键时刻 —— 按键后车机基本就停录了
+        # (实测按键后只剩 0~5 秒), 往后截没有素材。哨兵告警: 触发点前 5 秒起向后截。
         lead = float(dur) if manual else 5.0
     else:
         lead = max(0.0, float(lead))
@@ -9842,10 +9846,10 @@ def _push_window(cat, name, dur=30, lead=None):
     # 常见情况: 触发段本身就够长, 单段即可 (不翻整条事件, 省掉十几次 ffprobe)
     d0 = _clip_secs(segs[idx][1])
     if manual:
-        # 窗口终点贴触发时刻 (取实际素材末尾, 避免 timestamp 落在文件末尾之后)
-        end0 = min(off, d0)
-        if end0 >= dur:
-            return [segs[idx][1]], end0 - dur, float(dur), meta
+        # 按键两侧都要够: 起点落在段内, 且窗口终点 (按键后 dur-lead 秒) 不越过段尾;
+        # 任一侧不够就走跨段拼接 —— 后半程没有素材时整窗向前回溯补满 30 秒。
+        if off >= lead and off + (dur - lead) <= d0:
+            return [segs[idx][1]], off - lead, float(dur), meta
     else:
         ss0 = max(0.0, off - lead)
         if d0 >= dur and ss0 + dur <= d0:
