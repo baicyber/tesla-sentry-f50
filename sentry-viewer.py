@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.54"
+APP_VERSION = "26.0.55"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -4097,11 +4097,10 @@ async function openPlayer(ev, live = false, camera = '', clipName = '') {
       const hitOffset = matches.length === 1 ? Math.max(0, Math.min(seconds - matches[0].sourceStart, matches[0].length - 1)) : 0;
       triggerSource = matches.length === 1 ? {key:matches[0].key, offset:hitOffset} : null;
       triggerTime = matches.length === 1 ? matches[0].start + hitOffset : null;
-      // 手动保存 (点图标/按喇叭存下来) 的起播点跟飞书推送对齐: 推送视频是从触发的那一秒
-      // 开始截的 (_pick_clip 返回的 off), 而网页以前还要再往前 5 秒, 两边差 5 秒。
-      // 哨兵告警仍保留这 5 秒 —— 那是刻意留给"触发前发生了什么"的。
-      const manualSave = libraryCat === 'SavedClips' && !(ev.meta && String(ev.meta.reason || '').indexOf('sentry_') === 0);
-      const target = locateWall(triggerTime === null ? initial.start : triggerTime - (manualSave ? 0 : 5));
+      // 起播点和飞书推送视频对齐, 都取「触发点前 5 秒」(_push_window/_make_push_video 的 lead):
+      // 手动保存和哨兵告警一样, 这 5 秒是留给"看触发前发生了什么"的, 两边起点必须一致,
+      // 否则手机上斜着看网页和飞书会对不上同一帧。
+      const target = locateWall(triggerTime === null ? initial.start : triggerTime - 5);
       const preferred = camera || triggerCam(ev);
       camSel = preferred === '__all' || preferred === 'all' ? 'all'
         : allCameras.includes(preferred) ? preferred : (curClips[target.ix].vids.find(v => v.cam === 'front') || curClips[target.ix].vids[0]).cam;
@@ -9762,6 +9761,107 @@ def _pick_clip(cat, name):
     return os.path.join(d, front[0] if front else files[0]), 1.0, meta
 
 
+_DUR_CACHE = {}
+
+
+def _clip_secs(path):
+    """片段时长 (秒), 按 (路径, mtime, 大小) 缓存 —— 赶窗口可能要翻十几段, 别反复起 ffprobe。"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0.0
+    key = (path, st.st_mtime_ns, st.st_size)
+    v = _DUR_CACHE.get(key)
+    if v is None:
+        v = probe_duration(path) or 0.0
+        if len(_DUR_CACHE) > 400:
+            _DUR_CACHE.clear()
+        _DUR_CACHE[key] = v
+    return v
+
+
+def _push_window(cat, name, dur=30, lead=5.0):
+    """挑出推送视频要用的源窗口: 目标「触发点前 lead 秒起, 连续 dur 秒」。
+    车机录到「保存那一刻 / 事件结束」就停, 事件最后一段常常只有十几秒, 而触发点正好
+    落在里面 —— 只截这一段, 视频就只剩十几秒 (实测 21:53:16 的手动保存推出去只有 15s)。
+    这里把同一路相邻片段按拼接时间轴接起来: 触发点之后素材不够时整窗向前回溯, 而不是
+    把视频截短 (素材无论如何不足 dur 时才按实际长度出货)。
+    返回 (paths, ss, win, meta); paths 按时间正序, ss 是拼接轴上的起点, win 为可用时长。"""
+    d = os.path.join(ARCHIVE, cat, name)
+    meta = {}
+    try:
+        with open(os.path.join(d, "event.json"), encoding="utf-8", errors="ignore") as f:
+            meta = json.load(f) or {}
+    except Exception:
+        meta = {}
+    files = _ev_files(d)
+    if not files:
+        return None
+    cam_key = CAM_SUFFIX.get(int(meta.get("camera")) if str(meta.get("camera", "")).strip().isdigit() else -1)
+    segs = []
+    for f in files:
+        if cam_key and f.rsplit("-", 1)[-1][:-4] != cam_key:
+            continue
+        try:
+            segs.append([datetime.datetime.strptime(f[:19], "%Y-%m-%d_%H-%M-%S"), os.path.join(d, f)])
+        except ValueError:
+            pass
+    if not segs:                       # camera 对不上 (或没有 event.json) → 前视兜底
+        for f in files:
+            if not f.endswith("-front.mp4"):
+                continue
+            try:
+                segs.append([datetime.datetime.strptime(f[:19], "%Y-%m-%d_%H-%M-%S"), os.path.join(d, f)])
+            except ValueError:
+                pass
+    if not segs:
+        return None
+    segs.sort(key=lambda x: x[0])
+    ts = None
+    try:
+        ts = datetime.datetime.strptime(str(meta.get("timestamp"))[:19], "%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        ts = None
+    dur = max(5, min(60, int(round(float(dur or 30)))))
+    idx, off = 0, 1.0
+    if ts is not None:
+        for i, s in enumerate(segs):
+            if s[0] <= ts:
+                idx, off = i, (ts - s[0]).total_seconds()
+    off = max(0.0, off)
+    # 常见情况: 触发段本身就够长, 单段即可 (不翻整条事件, 省掉十几次 ffprobe)
+    d0 = _clip_secs(segs[idx][1])
+    ss0 = max(0.0, off - lead)
+    if d0 >= dur and ss0 + dur <= d0:
+        return [segs[idx][1]], ss0, float(dur), meta
+    # 跨段: 按整条事件该路的拼接时间轴算
+    segs = [(s[0], s[1], d0 if i == idx else _clip_secs(s[1])) for i, s in enumerate(segs)]
+    segs = [s for s in segs if s[2] > 0.5]          # 长度探不出来的坏文件剔除
+    if not segs:
+        return None
+    total = sum(s[2] for s in segs)
+    win = min(float(dur), total)
+    axis, acc = 0.0, 0.0
+    for st, _p, dd in segs:
+        if ts is not None and st <= ts:
+            axis = acc + max(0.0, min((ts - st).total_seconds(), dd))
+        acc += dd
+    start = min(max(0.0, axis - lead), max(0.0, total - win))
+    parts, ss, acc = [], 0.0, 0.0
+    for _st, p, dd in segs:
+        if not parts and acc + dd > start:
+            parts.append(p)
+            ss = max(0.0, start - acc)
+        elif parts:
+            parts.append(p)
+        acc += dd
+        if parts and acc >= start + win - 1e-6:
+            break
+    if not parts:
+        return None
+    return parts, ss, round(win, 2), meta
+
+
 def _trigger_frame(cat, name):
     """触发摄像头那一帧的封面图; 返回 (jpg 路径, meta)"""
     fp, off, meta = _pick_clip(cat, name)
@@ -10355,31 +10455,17 @@ def _wm_ass(fp, ss, dur, meta, size=(1280, 720)):
     return p
 
 
-def _make_push_video(fp, off, quality="480p", dur=30):
-    """把触发摄像头那一路片段, 从触发点前 5 秒起截 dur 秒, 转成体积可控的 mp4; 返回缓存路径。
+def _make_push_video(paths, ss, dur, meta, quality="480p"):
+    """把 _push_window 给出的窗口 (可能跨段) 转成体积可控的 mp4; 返回缓存路径, 实际时长见 probe。
     有行车遥测(SEI)且设备上有字体时, 烧录与网页同款的行车信息水印 (手动保存的行车片段即有遥测;
     停车哨兵片段没有, 不烧)。"""
     h, kbps = VID_Q.get(quality) or VID_Q["480p"]
-    dur = max(10, min(60, int(dur or 30)))
-    ss = max(0.0, float(off) - 5.0)       # 触发点前 5 秒, 能看到"人走过来"的过程
-    # 手动保存的片段: 触发点常在片段末尾, "前5秒起截"会只剩几秒。
-    # 按实际时长钳制: 起点往前挪, 保证凑满 dur 秒且不越过片段末尾。
-    try:
-        clip_dur = probe_duration(fp) or 0.0
-        if clip_dur > 0:
-            dur = max(5, min(dur, int(clip_dur)))
-            ss = max(0.0, min(ss, clip_dur - dur))
-    except Exception:
-        pass
+    dur = max(5, min(60, int(round(float(dur or 30)))))
+    fp = paths[0]
+    ss = max(0.0, float(ss))
     ass = ""
     try:
         if dur >= 10:
-            meta = {}
-            try:
-                with open(os.path.join(os.path.dirname(fp), "event.json"), encoding="utf-8", errors="ignore") as f:
-                    meta = json.load(f) or {}
-            except Exception:
-                meta = {}
             # 单路是 scale=-2:h, 真实宽度由源宽高比决定 (特斯拉原片 4:3 → 720p 只有 960 宽)。
             # ASS 的 PlayRes 必须等于真实输出尺寸, 否则 x 坐标会被按比例压缩而字号不变。
             sw, sh = probe_size(fp) or (1280, 960)
@@ -10387,7 +10473,8 @@ def _make_push_video(fp, off, quality="480p", dur=30):
             ass = _wm_ass(fp, ss, dur, meta, size=(ow, h)) or ""
     except Exception:
         ass = ""
-    key = hashlib.md5(("%s|%d|%.2f|%s|%d|%s" % (fp, int(off), ss, quality, dur, "wm3" if ass else "-")).encode()).hexdigest()[:16]
+    key = hashlib.md5(("%s|%.2f|%d|%s|%s" % ("|".join(paths), ss, dur, quality,
+                                              "wm3" if ass else "-")).encode()).hexdigest()[:16]
     out = os.path.join(RES_DIR, "push-%s.mp4" % key)
     if os.path.isfile(out) and os.path.getsize(out) > 0:
         return out
@@ -10398,10 +10485,19 @@ def _make_push_video(fp, off, quality="480p", dur=30):
     if ass:
         vf += ",subtitles='%s':fontsdir='%s'" % (ass.replace(":", "\\:").replace("'", ""),
                                                  _font_dir().replace("'", ""))
+    lst = ""
+    if len(paths) == 1:
+        src = ["-ss", "%.2f" % ss, "-t", str(dur), "-i", fp]
+    else:
+        # 跨段: concat 解封装把同一路相邻片段按顺序接起来, 时间轴连续, -ss 直接按拼接轴定位
+        lst = os.path.join(RES_DIR, "push-%s.list" % key)
+        with open(lst, "w", encoding="utf-8") as f:
+            for p in paths:
+                f.write("file '%s'\n" % p.replace("'", "'\\''"))
+        src = ["-ss", "%.2f" % ss, "-t", str(dur), "-f", "concat", "-safe", "0", "-i", lst]
     cmd = ["sh", "-c", 'echo 300 > /proc/self/oom_score_adj 2>/dev/null; exec "$0" "$@"',
-           FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "4",
-           "-ss", "%.2f" % ss, "-t", str(dur), "-i", fp,
-           "-vf", vf,
+           FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "4"] + src + [
+           "-vf", vf, "-map", "0:v:0", "-map", "0:a:0?",
            "-c:v", "libx264", "-preset", "superfast",
            "-b:v", "%dk" % kbps, "-maxrate", "%dk" % (kbps * 3 // 2), "-bufsize", "%dk" % (kbps * 3),
            "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-f", "mp4", "-y", tmp]
@@ -10419,6 +10515,12 @@ def _make_push_video(fp, off, quality="480p", dur=30):
         except OSError:
             pass
         raise RuntimeError("转码超时 (>5 分钟)")
+    finally:
+        if lst:
+            try:
+                os.unlink(lst)
+            except OSError:
+                pass
     if r.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
         try:
             os.unlink(tmp)
@@ -10649,11 +10751,12 @@ def notify_push(cat, name, test=False):
     # 视频模式: 先把触发摄像头那一路上传成视频消息, 再补一条精简卡片(带查看按钮)
     if use_dm and (conf.get("media") or "thumb") == "video":
         try:
-            fp, off, _meta = _pick_clip(cat, name)
-            if not fp:
-                raise RuntimeError("归档里没有可用的片段")
             dur = int(conf.get("vdur") or 30)
-            vid = _make_push_video(fp, off, conf.get("quality") or "480p", dur)
+            win = _push_window(cat, name, dur)
+            if not win:
+                raise RuntimeError("归档里没有可用的片段")
+            vid = _make_push_video(win[0], win[1], win[2], win[3], conf.get("quality") or "480p")
+            dur = int(round(win[2]))
             fk = _feishu_upload_file(conf, vid, dur)
             _feishu_send_media(conf, fk, img_key or "")
             try:
