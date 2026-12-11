@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.60"
+APP_VERSION = "26.0.61"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -3892,17 +3892,9 @@ function dropPrefetch() {
   prefetch = null;
 }
 
-// 四路行高算法 (纯函数, 便于回归): 画面铺满优先, 行高按片源真实比例算,
-// 不被竖屏视口 limit 压扁成 16:9 留黑边; 仅沉浸/全屏模式用 limit 兜底。
-function gridRowHeight(width, cols, rows, ratio, limit, immersive) {
-  const naturalRow = width / cols * ratio;
-  const rowGaps = Math.max(0, rows - 1) * 3;
-  /* 非沉浸式也要受可用高度约束: 桌面宽屏下单路 4:3 按宽度算出来是 858px 高,
-     控制条被顶到屏幕外, 得先滚一屏才能点播放。手机竖屏窄, naturalRow 本来就小于
-     limit, clamp 不会生效, 所以行为不变。 */
-  return Math.max(1, Math.min(naturalRow, Math.max(1, limit - rowGaps) / rows));
-}
-
+// 行高一律由「宽度」反推, 格子永远保持片源比例 —— 绝不按高度压扁格子:
+// 26.0.60 试过按可用高度夹行高, 手机上一屏放不下时四个格子被裁掉下半截,
+// 反推出来的宽度又把播放按钮挤成横向溢出, 所以高度这条路只在宽屏用, 而且有下限。
 function layoutPlayer() {
   const grid = byId('vgrid'), count = grid.children.length;
   const player = byId('player');
@@ -3919,15 +3911,17 @@ function layoutPlayer() {
   const video = grid.querySelector('video');
   const ratio = video && video.videoWidth ? video.videoHeight / video.videoWidth : 0.75;
   const landscapePhone = matchMedia('(orientation:landscape) and (max-height:550px)').matches;
-  const immersive = !!document.fullscreenElement || byId('player').classList.contains('expanded');
-  const top = document.querySelector('.player .ptop').getBoundingClientRect().bottom;
+  const immersive = !!document.fullscreenElement || player.classList.contains('expanded');
   const transportEl = document.querySelector('.player .transport');
   const infoEl = document.querySelector('.player .infocard');
   const camEl = byId('cambar');
   const tpanelEl = byId('tpanel');
+  /* 量高度前先把自己上一轮设的 maxWidth 清掉: 收窄会让播放按钮换行、控制条变高,
+     再拿变高的高度去算可用空间就越算越窄 (26.0.60 手机端就是这么滑到 283px 的)。 */
+  [wrap, transportEl, camEl, tpanelEl, infoEl].forEach(el => { if (el) el.style.maxWidth = ''; });
   const controls = (transportEl ? transportEl.offsetHeight : 0)
     + (camEl ? camEl.offsetHeight : 0) + (infoEl ? infoEl.offsetHeight : 0);
-  const telemetryHeight = byId('tpanel').offsetHeight;
+  const telemetryHeight = tpanelEl.offsetHeight;
   player.classList.toggle('has-telemetry', telemetryHeight > 0);
   /* 用滚动容器的真实可视高度算, 别再拿 innerHeight 乘系数估:
      1440 宽的下 .58 系数给出 522, 但格子高度其实由宽度决定 (858), 控制条直接跑到屏幕外。 */
@@ -3935,19 +3929,29 @@ function layoutPlayer() {
   const psPad = ps
     ? (parseFloat(getComputedStyle(ps).paddingTop) || 0) + (parseFloat(getComputedStyle(ps).paddingBottom) || 0)
     : 0;
-  const psH = ps ? ps.clientHeight - psPad : innerHeight - top;
+  const psH = ps ? ps.clientHeight - psPad : innerHeight;
   const available = Math.max(160, psH - controls - telemetryHeight - 40);
-  const limit = landscapePhone ? Math.max(100, innerHeight - top - telemetryHeight - 22)
-    : Math.max(160, available);
+  const GAP = 3;
+  const rowGaps = Math.max(0, rows - 1) * GAP;
+  const naturalRow = hostW / cols * ratio;
+  /* 宽屏一屏放不下时按高度收窄整块 (PC 上控制条不再被顶到屏幕外), 但：
+     - 下限 620px: 再窄播放按钮就放不下了, 放不下宁可让内容上下滚;
+     - 手机 (hostW < 720) 一律不收窄 —— 竖屏本来就铺满宽度, 收了反而把格子裁掉、
+       把 8 个按钮挤成横向溢出。 */
+  const MIN_W = 560;
+  let targetW = hostW;
+  if (hostW >= 720 && !immersive && !landscapePhone && naturalRow * rows + rowGaps > available) {
+    const byH = Math.round(((available - rowGaps) / rows) * cols / ratio + (cols - 1) * GAP);
+    targetW = Math.min(hostW, Math.max(Math.min(hostW, MIN_W), byH));
+  }
+  const cellW = Math.max(1, (targetW - Math.max(0, cols - 1) * GAP) / cols);
+  const rowH = Math.max(1, cellW * ratio);
   grid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0,1fr))';
-  const rowH = gridRowHeight(hostW, cols, rows, ratio, limit, immersive);
   grid.style.gridAutoRows = Math.max(1, Math.round(rowH)) + 'px';
-  /* 按行高反推这块画面该有多宽: 格子严格保持片源比例 (不拉伸也不裁边), 整块居中。
-     手机竖屏时反推宽度通常大于可用宽度, 等于不生效, 和以前一样铺满。 */
-  const cellsW = ratio > 0 ? Math.round(rowH * cols / ratio + (cols - 1) * 3) : hostW;
-  const targetW = immersive || landscapePhone ? 0 : Math.min(hostW, cellsW);
+  /* 收窄时让播放条/摄像头条跟画面同宽居中; 没收窄 (手机、全屏) 就交回 CSS。 */
+  const narrow = targetW < hostW - 2;
   [wrap, transportEl, camEl, tpanelEl, infoEl].forEach(el => {
-    if (el) el.style.maxWidth = targetW ? targetW + 'px' : '';
+    if (el) el.style.maxWidth = narrow ? targetW + 'px' : '';
   });
 }
 
