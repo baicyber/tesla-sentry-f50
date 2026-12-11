@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.59"
+APP_VERSION = "26.0.60"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -2294,6 +2294,16 @@ body.watching .library-page,body.settings-open .library-page { visibility:hidden
 .list-toggle { width:36px; height:36px; display:grid; place-items:center; background:transparent; color:var(--muted); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
 .library-shade { display:none; }
 .player.library-collapsed .watch-list { display:none; }
+/* 桌面: 列表加宽一点(248px 放"2026/12/11 · 哨兵警觉"太挤), 细滚动条, 标题稍大 */
+@media (min-width:1000px){
+  .watch-list { width:clamp(264px,21vw,330px); padding:22px 14px; }
+  #watch-items { scrollbar-width:thin; }
+  #watch-items::-webkit-scrollbar { width:9px; }
+  #watch-items::-webkit-scrollbar-thumb { background:var(--line2); border-radius:5px; }
+  #watch-items::-webkit-scrollbar-track { background:transparent; }
+  .player .ptitle { font-size:15px; }
+  .player .pscroll > * { margin-inline:auto; }
+}
 body.settings-open { overflow:hidden; }
 .mask.open { display:none; }
 .panel { top:var(--overlay-top); left:0; right:0; bottom:0; transform:none; width:100%; max-width:none; max-height:none; height:calc(100% - var(--overlay-top)); padding:0; border:0; border-radius:0; box-shadow:none; overflow:hidden; background:var(--bg); z-index:210; }
@@ -3887,9 +3897,10 @@ function dropPrefetch() {
 function gridRowHeight(width, cols, rows, ratio, limit, immersive) {
   const naturalRow = width / cols * ratio;
   const rowGaps = Math.max(0, rows - 1) * 3;
-  return immersive
-    ? Math.max(1, Math.min(naturalRow, Math.max(1, limit - rowGaps) / rows))
-    : naturalRow;
+  /* 非沉浸式也要受可用高度约束: 桌面宽屏下单路 4:3 按宽度算出来是 858px 高,
+     控制条被顶到屏幕外, 得先滚一屏才能点播放。手机竖屏窄, naturalRow 本来就小于
+     limit, clamp 不会生效, 所以行为不变。 */
+  return Math.max(1, Math.min(naturalRow, Math.max(1, limit - rowGaps) / rows));
 }
 
 function layoutPlayer() {
@@ -3900,20 +3911,44 @@ function layoutPlayer() {
   player.querySelector('.list-toggle').setAttribute('aria-expanded', String(listVisible));
   if (!count) return;
   const [cols, rows] = gridDims(count);
-  const width = grid.clientWidth;
+  const wrap = grid.parentElement, host = wrap ? wrap.parentElement : null;
+  const hostPad = host
+    ? (parseFloat(getComputedStyle(host).paddingLeft) || 0) + (parseFloat(getComputedStyle(host).paddingRight) || 0)
+    : 0;
+  const hostW = Math.max(160, (host ? host.clientWidth : innerWidth) - hostPad);
   const video = grid.querySelector('video');
   const ratio = video && video.videoWidth ? video.videoHeight / video.videoWidth : 0.75;
   const landscapePhone = matchMedia('(orientation:landscape) and (max-height:550px)').matches;
   const immersive = !!document.fullscreenElement || byId('player').classList.contains('expanded');
   const top = document.querySelector('.player .ptop').getBoundingClientRect().bottom;
-  const controls = document.querySelector('.transport').offsetHeight + byId('cambar').offsetHeight;
+  const transportEl = document.querySelector('.player .transport');
+  const infoEl = document.querySelector('.player .infocard');
+  const camEl = byId('cambar');
+  const tpanelEl = byId('tpanel');
+  const controls = (transportEl ? transportEl.offsetHeight : 0)
+    + (camEl ? camEl.offsetHeight : 0) + (infoEl ? infoEl.offsetHeight : 0);
   const telemetryHeight = byId('tpanel').offsetHeight;
   player.classList.toggle('has-telemetry', telemetryHeight > 0);
-  const available = innerHeight - top - controls - telemetryHeight - 55;
-  const limit = landscapePhone ? Math.max(100, innerHeight - top - telemetryHeight - 22) :
-    immersive ? Math.max(160, available) : Math.max(160, Math.min(innerHeight * .58, available));
+  /* 用滚动容器的真实可视高度算, 别再拿 innerHeight 乘系数估:
+     1440 宽的下 .58 系数给出 522, 但格子高度其实由宽度决定 (858), 控制条直接跑到屏幕外。 */
+  const ps = player.querySelector('.pscroll');
+  const psPad = ps
+    ? (parseFloat(getComputedStyle(ps).paddingTop) || 0) + (parseFloat(getComputedStyle(ps).paddingBottom) || 0)
+    : 0;
+  const psH = ps ? ps.clientHeight - psPad : innerHeight - top;
+  const available = Math.max(160, psH - controls - telemetryHeight - 40);
+  const limit = landscapePhone ? Math.max(100, innerHeight - top - telemetryHeight - 22)
+    : Math.max(160, available);
   grid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0,1fr))';
-  grid.style.gridAutoRows = Math.max(1, gridRowHeight(width, cols, rows, ratio, limit, immersive)) + 'px';
+  const rowH = gridRowHeight(hostW, cols, rows, ratio, limit, immersive);
+  grid.style.gridAutoRows = Math.max(1, Math.round(rowH)) + 'px';
+  /* 按行高反推这块画面该有多宽: 格子严格保持片源比例 (不拉伸也不裁边), 整块居中。
+     手机竖屏时反推宽度通常大于可用宽度, 等于不生效, 和以前一样铺满。 */
+  const cellsW = ratio > 0 ? Math.round(rowH * cols / ratio + (cols - 1) * 3) : hostW;
+  const targetW = immersive || landscapePhone ? 0 : Math.min(hostW, cellsW);
+  [wrap, transportEl, camEl, tpanelEl, infoEl].forEach(el => {
+    if (el) el.style.maxWidth = targetW ? targetW + 'px' : '';
+  });
 }
 
 function toggleLibrary(show) {
@@ -6204,6 +6239,33 @@ byId('startmask').onclick = playAll;
 byId('skip-back').onclick = () => { if (cur) seekWall(currentClip().start + playbackOffset() - 10, -1); };
 byId('skip-next').onclick = () => { if (cur) seekWall(currentClip().start + playbackOffset() + 10); };
 byId('trigger-marker').onclick = () => { if (triggerTime !== null) seekWall(triggerTime); };
+/* 桌面端回看是鼠标键盘操作: 方向键前后 10 秒、空格播放暂停、F 全屏、
+   滚轮在画面上前后翻(带 260ms 节流, 一次滚动只走一格)、双击画面全屏。
+   移动端不会触发这些(没有滚轮/双击由触摸合成), 不额外判断 pointer 类型。 */
+document.addEventListener('keydown', (e) => {
+  if (!byId('player').classList.contains('open') || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+  const tag = (e.target && e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'select' || tag === 'textarea' || (e.target && e.target.isContentEditable)) return;
+  if (e.key === 'ArrowLeft') { e.preventDefault(); byId('skip-back').click(); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); byId('skip-next').click(); }
+  else if (e.key === ' ' || e.code === 'Space') { e.preventDefault(); byId('ppbtn').click(); }
+  else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); byId('screenbtn').click(); }
+});
+let wheelSeekAt = 0;
+byId('vgrid').addEventListener('wheel', (e) => {
+  if (!byId('player').classList.contains('open')) return;
+  if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;      // 横向滑动交给浏览器
+  e.preventDefault();
+  const now = Date.now();
+  if (now - wheelSeekAt < 260) return;                        // 触控板惯性会连发几十个 wheel
+  wheelSeekAt = now;
+  byId(e.deltaY > 0 ? 'skip-next' : 'skip-back').click();
+}, { passive: false });
+byId('vgrid').addEventListener('dblclick', (e) => {
+  if (e.target && e.target.tagName === 'BUTTON') return;
+  e.preventDefault();
+  byId('screenbtn').click();
+});
 byId('seek').onpointerdown = event => { seekPointerStart = event.clientX; editingSeek = true; dropPrefetch(); };
 byId('seek').onpointermove = function(event) {
   this.title = timelineGapAt(event.clientX)?.title || '';
