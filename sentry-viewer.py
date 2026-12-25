@@ -342,7 +342,7 @@ SOCK_TIMEOUT = 30               # 单连接读写超时秒数, 防慢连接长�
 #           本版 = 26.0.41 的像素闸门 + 同一处封面修复, 是完整超集。
 # 26.0.44 = 26.0.43 + 封面 URL 带构建号(&v=APP_VER)。26.0.43 只改了响应头,
 #           但手机上已经按旧头(max-age 7 天)缓存过的封面不会去复验, 必须换 URL 才失效。
-APP_VERSION = "26.0.61"
+APP_VERSION = "26.0.62"
 VIEWER_BUILD = APP_VERSION
 OTA_REPO = os.environ.get("TSF_OTA_REPO", "baicyber/tesla-sentry-f50")
 _OTA_DEFAULT = ",".join([
@@ -2109,6 +2109,7 @@ body.watching { overflow:hidden; }
 /* 画面铺满格子: 格子高度由 layoutPlayer 按片源比例定, cover 兜底任意比例都不留黑边 */
 .player .vcell video { object-fit:cover; }
 .player .vgrid.one .vcell { cursor:default; }
+.player .vgrid.one.solo .vcell { cursor:zoom-out; }
 .player .clabel { z-index:2; left:10px; top:10px; right:auto; bottom:auto; letter-spacing:.05em; }
 /* Keep the last frame visible during brief decoder and network waits. */
 .player .cload.buffering { z-index:2; inset:auto 8px 8px auto; border-radius:4px; padding:3px 7px;
@@ -4868,7 +4869,7 @@ function mountCell(cam, file, prepared, offset, generation, seekStartup = false,
   label.className = 'clabel'; label.textContent = camLabel(cam);
   status.className = 'cload';
   cell.append(label, status);
-  if (camSel === 'all') cell.onclick = () => setCam(cam);
+  cell.onclick = camSel === 'all' ? () => setCam(cam) : () => setCam('all');
   if (!file || (file.duration > 0 && offset >= file.duration)) {
     status.textContent = '此时段无画面';
     return cell;
@@ -5091,6 +5092,7 @@ function showClip(ix, offset, continuous = false, seekStartup = false, reuseExis
   grid.replaceChildren(...cells);
   grid.classList.remove('loading');
   grid.classList.toggle('one', cells.length === 1);
+  grid.classList.toggle('solo', camSel !== 'all');
   layoutPlayer();
   cameraBar();
   renderInfo();
@@ -5604,6 +5606,7 @@ function addLiveCameras(previous) {
   }
   cur = group.event;
   grid.classList.toggle('one', channels.length === 1);
+  grid.classList.toggle('solo', camSel !== 'all');
   updateDemand();
   renderInfo();
   layoutPlayer();
