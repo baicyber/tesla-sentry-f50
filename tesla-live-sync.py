@@ -25,6 +25,7 @@ exFAT 目录项里 DataLength 在文件关闭时才落最终值, 因此必须:
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -60,6 +61,7 @@ MNT = os.environ.get("TSF_MNT", "/tmp/teslamnt")
 LOG = os.environ.get("TSF_LIVE_LOG", "/root/tesla-live.log")
 STATE = os.environ.get("TSF_LIVE_STATE", "/root/.tesla-live-state.json")
 INTERVAL = int(os.environ.get("TSF_LIVE_INTERVAL", "15"))
+IDLE_FALLBACK_SEC = int(os.environ.get("TSF_IDLE_FALLBACK_SEC", "300"))
 RECENT_INTERVAL = 5
 RECENT_SEGMENT_SECONDS = 60
 RECENT_FAST_BEFORE = 5
@@ -199,6 +201,7 @@ class ExFat:
         if self.num_fats > 1 and (self.vol_flags & 0x1):
             self.active_fat += self.fat_len
         self.heap_byte = self.heap_offset * self.bytes_per_sector
+        self._dir_cache = {}
 
     # ---------- 底层读取 ----------
     def pread(self, n, off):
@@ -274,6 +277,10 @@ class ExFat:
         else:
             clist = self.chain(cluster, 64)
         data = b"".join(self.read_cluster(c) for c in clist)
+        digest = hashlib.blake2b(data, digest_size=16).digest()
+        cached = self._dir_cache.get(cluster)
+        if cached is not None and cached[0] == digest:
+            return cached[1]
         entries = []
         i = 0
         total = len(data)
@@ -314,6 +321,9 @@ class ExFat:
                 continue
             entries.append(Entry(name, bool(attrs & 0x10), first, size_, vdl, mtime, no_chain, ok))
             i = set_end
+        if len(self._dir_cache) > 512:
+            self._dir_cache.clear()
+        self._dir_cache[cluster] = (digest, entries)
         return entries
 
     def find(self, entries, name):
@@ -721,6 +731,26 @@ def dump(exfat):
             print("   %s %-40s size=%d" % ("DIR " if it.is_dir else "FILE", it.name, it.size))
 
 
+def _img_sig(st):
+    return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _cat_has_work(state, cat, wall_now, recent):
+    prefix = cat + "/"
+    pending = state.get("__pending__", {})
+    failures = state.get("__failures__", {})
+    for k in pending:
+        if not k.startswith(prefix):
+            continue
+        fail = failures.get(k)
+        if fail and wall_now < fail.get("next", 0):
+            continue
+        return True
+    if cat == "RecentClips" and recent is not None and recent.candidate is not None:
+        return True
+    return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dump", action="store_true")
@@ -757,6 +787,9 @@ def main():
     intervals = {"RecentClips": RECENT_INTERVAL, "SentryClips": args.interval, "SavedClips": args.interval}
     next_scan = dict.fromkeys(intervals, 0)
     recent = RecentSchedule()
+    last_clean_sig = {}
+    last_full_scan = {}
+    sig_seen = (None, 0.0)
     while True:
         delay = min(next_scan.values()) - time.monotonic()
         if delay > 0:
@@ -767,13 +800,37 @@ def main():
             continue
         for cat in cats:
             next_scan[cat] = recent.next_check(now) if cat == "RecentClips" else now + intervals[cat]
+
+        try:
+            st_pre = os.stat(IMG)
+        except OSError as ex:
+            log("镜像不可读: %s" % ex)
+            continue
+        sig_pre = _img_sig(st_pre)
+        if sig_seen[0] != sig_pre:
+            sig_seen = (sig_pre, now)
+            last_clean_sig.clear()
+        wall_now = time.time()
+        img_settled = (now - sig_seen[1]) >= 3.0
+        active_cats = []
+        for cat in cats:
+            fallback_due = IDLE_FALLBACK_SEC > 0 and (now - last_full_scan.get(cat, 0.0) >= IDLE_FALLBACK_SEC)
+            if (img_settled and not fallback_due
+                    and last_clean_sig.get(cat) == sig_pre
+                    and not _cat_has_work(state, cat, wall_now, recent)):
+                continue
+            active_cats.append(cat)
+        if not active_cats:
+            continue
+        active_cats = tuple(active_cats)
+
         refresh_storage_settings()
         free_mb = archive_free_mb()
         if free_mb < FREE_MIN_MB:
-            now = time.time()
-            if now >= free_log_at:
+            now_wall = time.time()
+            if now_wall >= free_log_at:
                 log("归档空间不足 (%s MB)，暂停本轮同步" % free_mb)
-                free_log_at = now + FREE_LOG_INTERVAL
+                free_log_at = now_wall + FREE_LOG_INTERVAL
             continue
         lk = usb_shared_lock()
         if lk is None:
@@ -787,6 +844,7 @@ def main():
         try:
             # 网页正在管理U盘(已挂载)时跳过, 避免与挂载视图不一致
             if os.path.ismount(MNT):
+                last_clean_sig.clear()
                 continue
             # 镜像被重建/替换时 fd 会指向旧 inode, 需要重开
             try:
@@ -796,14 +854,31 @@ def main():
                     exfat.close()
                     exfat = ExFat(IMG)
                     recent = RecentSchedule()
+                    last_clean_sig.clear()
             except OSError as ex:
                 log("镜像不可读: %s" % ex)
                 continue
-            do_sync(exfat, state, cats=cats, recent=recent)
-            if "RecentClips" in cats:
+            sig_before = _img_sig(st)
+            copied, _ = do_sync(exfat, state, cats=active_cats, recent=recent)
+            if "RecentClips" in active_cats:
                 next_scan["RecentClips"] = recent.next_check(now)
+            try:
+                sig_after = _img_sig(os.stat(IMG))
+            except OSError:
+                sig_after = None
+            wall_after = time.time()
+            if sig_after == sig_before and copied == 0:
+                for cat in active_cats:
+                    if not _cat_has_work(state, cat, wall_after, recent):
+                        last_clean_sig[cat] = sig_after
+                        last_full_scan[cat] = now
+                    else:
+                        last_clean_sig.pop(cat, None)
+            else:
+                last_clean_sig.clear()
         except Exception as e:
             log("轮询异常: %s" % e)
+            last_clean_sig.clear()
         finally:
             usb_unlock(lk)
 
